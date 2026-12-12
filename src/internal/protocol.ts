@@ -1,0 +1,148 @@
+import type { WireChange } from './changes'
+import { MirelError, type SerializedMirelError } from './errors'
+import type { SyncRecord } from './sync-value'
+
+export const PROTOCOL_VERSION = 1 as const
+export const DEFAULT_NAMESPACE = 'mirel'
+
+const NAMESPACE_RE = /^[a-zA-Z0-9._-]{1,64}$/
+
+export function assertNamespace(namespace: string): string {
+  if (typeof namespace !== 'string' || !NAMESPACE_RE.test(namespace)) {
+    throw new MirelError(
+      'INVALID_CONTRACT',
+      'namespace must be a non-empty string of 1..64 letters, digits, dots, underscores, or hyphens.',
+    )
+  }
+  return namespace
+}
+
+export function requestChannel(namespace = DEFAULT_NAMESPACE): string {
+  return `@sovea/mirel:${assertNamespace(namespace)}:request`
+}
+
+export function messageChannel(namespace = DEFAULT_NAMESPACE): string {
+  return `@sovea/mirel:${assertNamespace(namespace)}:message`
+}
+
+export function defaultBridgeKey(namespace = DEFAULT_NAMESPACE): string {
+  const safe = assertNamespace(namespace)
+  return safe === DEFAULT_NAMESPACE ? '__mirel__' : `__mirel_${safe}__`
+}
+
+interface Envelope {
+  readonly protocolVersion: typeof PROTOCOL_VERSION
+  readonly contractVersion: number
+  readonly store: string
+}
+
+interface SubscriptionEnvelope extends Envelope {
+  readonly subscriptionId: string
+}
+
+export interface SubscribeRequest extends SubscriptionEnvelope {
+  readonly type: 'SUBSCRIBE'
+  readonly requestId: string
+}
+
+export interface UnsubscribeRequest extends SubscriptionEnvelope {
+  readonly type: 'UNSUBSCRIBE'
+  readonly streamId?: string
+}
+
+export interface ResyncRequest extends SubscriptionEnvelope {
+  readonly type: 'RESYNC'
+  readonly requestId: string
+  readonly hostEpoch?: string
+  readonly streamId?: string
+}
+
+export interface ActionRequest extends Envelope {
+  readonly type: 'ACTION'
+  readonly action: string
+  readonly args: readonly unknown[]
+  readonly commandId: string
+}
+
+export interface CancelActionRequest extends Envelope {
+  readonly type: 'CANCEL_ACTION'
+  readonly commandId: string
+}
+
+export type RendererRequest =
+  | SubscribeRequest
+  | UnsubscribeRequest
+  | ResyncRequest
+  | ActionRequest
+  | CancelActionRequest
+
+export interface Commit {
+  readonly baseRevision: number
+  readonly revision: number
+  readonly commandId?: string
+  readonly changes: readonly WireChange[]
+}
+
+export interface SnapshotMessage extends SubscriptionEnvelope {
+  readonly type: 'SNAPSHOT'
+  readonly requestId: string
+  readonly hostEpoch: string
+  readonly streamId: string
+  readonly revision: number
+  readonly state: SyncRecord
+}
+
+export interface CommitsMessage extends Envelope {
+  readonly type: 'COMMITS'
+  readonly hostEpoch: string
+  readonly streamId: string
+  readonly commits: readonly Commit[]
+}
+
+export interface StreamClosedMessage extends SubscriptionEnvelope {
+  readonly type: 'STREAM_CLOSED'
+  readonly hostEpoch?: string
+  readonly streamId?: string
+  readonly error: SerializedMirelError
+}
+
+export type MainMessage = SnapshotMessage | CommitsMessage | StreamClosedMessage
+
+interface ActionResultBase extends Envelope {
+  readonly type: 'ACTION_RESULT'
+  readonly commandId: string
+  readonly hostEpoch: string
+  readonly visibleThroughRevision: number
+}
+
+export type ActionResultMessage =
+  | (ActionResultBase & { readonly ok: true; readonly result: unknown })
+  | (ActionResultBase & { readonly ok: false; readonly error: SerializedMirelError })
+
+export interface RequestAck {
+  readonly ok: true
+}
+
+export interface RequestFailure {
+  readonly ok: false
+  readonly error: SerializedMirelError
+}
+
+export type RequestResult = RequestAck | RequestFailure | ActionResultMessage
+
+export interface BridgeApi {
+  subscribe(request: SubscribeRequest): Promise<RequestResult>
+  unsubscribe(request: UnsubscribeRequest): Promise<RequestResult>
+  resync(request: ResyncRequest): Promise<RequestResult>
+  action(request: ActionRequest): Promise<RequestResult>
+  cancelAction(request: CancelActionRequest): Promise<RequestResult>
+  listen(listener: (message: unknown) => void): number
+  unlisten(listenerId: number): void
+}
+
+export function envelope(
+  store: string,
+  contractVersion: number,
+): Pick<Envelope, 'protocolVersion' | 'contractVersion' | 'store'> {
+  return { protocolVersion: PROTOCOL_VERSION, contractVersion, store }
+}
