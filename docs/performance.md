@@ -18,13 +18,24 @@ Main capture, in-memory delivery and real Electron actions.
 ## Batch deliberately
 
 Main groups synchronous writes in a microtask by default. To collect updates
-over a longer window, set `batching: { intervalMs: 16 }` in `configureMain`.
+over a longer window, set `batching: { intervalMs: 16 }` in `configureMain`,
+or override `batching` per store in `createStore`, `createScopedStore`, or
+`runtime.register(store, { batching })` so latency-sensitive UI stores can stay
+on `'microtask'` while high-frequency streams coalesce on an interval.
 Add `leading: true` to flush an isolated write on the next microtask while
 still coalescing bursts within `intervalMs`, and `maxBatchSize` to flush early
 when a burst exceeds a commit count cap. Contiguous commits can travel together
 while preserving the final revision. Waiting for a trailing flush can add
 latency to subscribed actions. An interval does not guarantee a particular
 frame rate.
+
+Main also protects against slow or occluded windows with sliding-window
+backpressure (`backpressure` option in `configureMain` / `createRuntime`,
+enabled by default with `maxInFlight: 64`). Healthy windows acknowledge
+periodically with zero extra latency on light traffic; stalled windows pause
+IPC pushes, squash pending commits in place, and either resume with a single
+Range Commit or self-heal via a fresh snapshot (`onOverflow: 'resync'`) or
+disconnect (`onOverflow: 'disconnect'`) once pending budgets are exceeded.
 
 For a burst of edits that belong to one user gesture, start with
 [one action for the selection](actions.md#send-a-selection-in-one-action).
@@ -85,6 +96,7 @@ wait. A disconnect can end it as `interrupted`.
 | `snapshot:sent` | Local clone and send time and the revision sent. |
 | `commit:flush` | Logical commits before batching, successful messages, changes summed across those messages and time spent flushing. Two windows receiving one change each count as two changes. |
 | `action:completed` | Main execution time and outcome for a renderer call after authorization. |
+| `subscriber:backpressure` | Per-subscriber flow-control transition (`pause`, `resume`, `resync`, or `disconnect`), pending commit count and in-flight depth. |
 
 | Renderer event | What it measures |
 | --- | --- |

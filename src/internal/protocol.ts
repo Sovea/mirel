@@ -38,6 +38,10 @@ export function messageChannel(namespace = DEFAULT_NAMESPACE): string {
   return `@sovea/mirel:${assertNamespace(namespace)}:message`
 }
 
+export function ackChannel(namespace = DEFAULT_NAMESPACE): string {
+  return `@sovea/mirel:${assertNamespace(namespace)}:ack`
+}
+
 export function defaultBridgeKey(namespace = DEFAULT_NAMESPACE): string {
   const safe = assertNamespace(namespace)
   return safe === DEFAULT_NAMESPACE ? '__mirel__' : `__mirel_${safe}__`
@@ -68,6 +72,13 @@ export interface ResyncRequest extends SubscriptionEnvelope {
   readonly requestId: string
   readonly hostEpoch?: string
   readonly streamId?: string
+  readonly lastRevision?: number
+}
+
+export interface AckRequest extends SubscriptionEnvelope {
+  readonly type: 'ACK'
+  readonly streamId: string
+  readonly revision: number
 }
 
 export interface ActionRequest extends Envelope {
@@ -86,6 +97,7 @@ export type RendererRequest =
   | SubscribeRequest
   | UnsubscribeRequest
   | ResyncRequest
+  | AckRequest
   | ActionRequest
   | CancelActionRequest
 
@@ -112,6 +124,15 @@ export interface CommitsMessage extends Envelope {
   readonly hostEpoch: string
   readonly streamId: string
   readonly commits: readonly Commit[]
+  /** Requests a lightweight delivery acknowledgement for sliding-window backpressure. */
+  readonly ackRequested?: true
+}
+
+export interface ResyncRequiredMessage extends SubscriptionEnvelope {
+  readonly type: 'RESYNC_REQUIRED'
+  readonly hostEpoch: string
+  readonly streamId: string
+  readonly reason: 'backpressure'
 }
 
 export interface StreamClosedMessage extends SubscriptionEnvelope {
@@ -121,7 +142,7 @@ export interface StreamClosedMessage extends SubscriptionEnvelope {
   readonly error: SerializedMirelError
 }
 
-export type MainMessage = SnapshotMessage | CommitsMessage | StreamClosedMessage
+export type MainMessage = SnapshotMessage | CommitsMessage | ResyncRequiredMessage | StreamClosedMessage
 
 interface ActionResultBase extends Envelope {
   readonly type: 'ACTION_RESULT'
@@ -149,6 +170,7 @@ export interface BridgeApi {
   subscribe(request: SubscribeRequest): Promise<RequestResult>
   unsubscribe(request: UnsubscribeRequest): Promise<RequestResult>
   resync(request: ResyncRequest): Promise<RequestResult>
+  ack(request: AckRequest): void
   action(request: ActionRequest): Promise<RequestResult>
   cancelAction(request: CancelActionRequest): Promise<RequestResult>
   listen(listener: (message: unknown) => void): number

@@ -270,6 +270,7 @@ describe('Scoped Store end-to-end', () => {
       subscribe: (req: Parameters<typeof transport.request>[0]) => transport.request(req),
       unsubscribe: (req: Parameters<typeof transport.request>[0]) => transport.request(req),
       resync: (req: Parameters<typeof transport.request>[0]) => transport.request(req),
+      ack: (req: unknown) => transport.send?.(req),
       action: (req: Parameters<typeof transport.request>[0]) => transport.request(req),
       cancelAction: (req: Parameters<typeof transport.request>[0]) => transport.request(req),
       listen: (fn: (m: unknown) => void) => {

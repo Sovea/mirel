@@ -18,6 +18,7 @@ export type MirelErrorCode =
   | 'INVALID_SYNC_VALUE'
   | 'NOT_READY'
   | 'PROTOCOL_MISMATCH'
+  | 'SLOW_CONSUMER'
   | 'STORE_NOT_FOUND'
   | 'SYNC_FAILED'
   | 'TIMEOUT'

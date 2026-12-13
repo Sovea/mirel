@@ -22,11 +22,12 @@ The root exports the `MirelError` class at runtime. Inspect `error.code`,
 
 ## Main · `@sovea/mirel/main`
 
-`createStore(name, { state, actions?, version?, autoRegister?, onListenerError? })`
+`createStore(name, { state, actions?, version?, batching?, autoRegister?, onListenerError? })`
 creates a MainStore. Use a plain object as the initial state. The name starts
 with a letter and contains up to 128 letters, digits, dots, underscores or
 hyphens. The version defaults to 1. The optional `actions(set, get)` factory
-returns the handlers available to callers.
+returns the handlers available to callers. Optional `batching` overrides the
+runtime's default outbound batching policy for this store.
 
 | Member | Behavior |
 | --- | --- |
@@ -41,7 +42,7 @@ returns the handlers available to callers.
 after an `await`. It throws outside an action. See [actions](actions.md).
 
 `createScopedStore(name, options)` accepts a state object or `state(scopeId)`,
-an optional `actions(set, get, scopeId)` factory, `idleTtlMs`, `onCreate` and
+an optional `actions(set, get, scopeId)` factory, `batching`, `idleTtlMs`, `onCreate` and
 `onDispose`. Use `get(id)` to inspect an existing instance or
 `getOrCreate(id)` to materialize it. The manager also exposes `has(id)`,
 `keys()`, `evict(id)` and `dispose()`. See [scoped stores](scoped-stores.md).
@@ -58,12 +59,13 @@ endpoint can have only one active runtime per namespace.
 | `stores` | Initial singleton stores and scoped managers |
 | `namespace` | Channel namespace, default `mirel`. Match it in Preload. |
 | `authorize` | Synchronous or async [access policy](security.md) |
-| `batching` | `'microtask'` by default, or `{ intervalMs, leading?, maxBatchSize? }` (`intervalMs` from 0 to 2,147,483,397 ms, optional immediate idle flush via `leading: true`, optional early flush cap via `maxBatchSize`) |
+| `batching` | Default strategy for stores without their own override: `'microtask'` by default, or `{ intervalMs, leading?, maxBatchSize? }` (`intervalMs` from 0 to 2,147,483,397 ms, optional immediate idle flush via `leading: true`, optional early flush cap via `maxBatchSize`) |
+| `backpressure` | Sliding-window flow control protecting Main and slow/occluded Renderers. Enabled by default (`maxInFlight: 64`, `maxPendingCommits: 256`, `maxPendingChanges: 4096`, `onOverflow: 'resync'`, or `'disconnect'` to close with `SLOW_CONSUMER`). Set `false` to disable. |
 | `onError` | Receives a `MirelRuntimeErrorEvent` for request, send or action errors |
-| `diagnostics` | Receives a `MainDiagnosticEvent` for subscriptions, snapshot sends, batch flushes and renderer-initiated actions |
+| `diagnostics` | Receives a `MainDiagnosticEvent` for subscriptions, snapshot sends, batch flushes, backpressure transitions and renderer-initiated actions |
 | `ipcMain` | Injected IPC implementation, usually supplied by Electron |
 
-Both factories return a `MirelRuntime` with `register(store)` (returns a disposer),
+Both factories return a `MirelRuntime` with `register(store, { batching? }?)` (returns a disposer; registration `batching` takes precedence over store and runtime defaults),
 `unregister(name)`, `disconnect(webContentsId)` and `dispose()`.
 
 ## Preload · `@sovea/mirel/preload`
@@ -103,6 +105,7 @@ error can include a reason in `error.data`.
 | `request-timeout` | Neither the subscription reply nor its matching snapshot arrived in time. |
 | `snapshot-timeout` | Main acknowledged the request but the matching snapshot did not arrive in time. |
 | `revision-regression` | The recovered state falls behind a known revision of the same host. |
+| `backpressure` | Main requested a fresh snapshot because this window fell past its paused backpressure budget. |
 
 `createScopedStore<typeof mainManager>(name, options?)` accepts a per-ID
 fallback factory or object and optional `idleReleaseMs`. The pool provides

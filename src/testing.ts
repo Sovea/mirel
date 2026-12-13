@@ -1,4 +1,4 @@
-import type { IpcMainInvokeEvent, WebContents } from 'electron'
+import type { IpcMainEvent, IpcMainInvokeEvent, WebContents } from 'electron'
 import { cloneSyncTree } from './internal/sync-value'
 import type {
   ScopedStoreActions,
@@ -217,12 +217,27 @@ class VirtualWebContents {
  */
 export function createTestRuntime(options: CreateTestRuntimeOptions = {}): TestRuntime {
   const handlers = new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown>()
+  const oneWayListeners = new Map<string, Set<(event: IpcMainEvent, ...args: unknown[]) => void>>()
   const ipcMain: IpcMainLike = {
     handle(channel, listener) {
       handlers.set(channel, listener)
     },
     removeHandler(channel) {
       handlers.delete(channel)
+    },
+    on(channel, listener) {
+      let set = oneWayListeners.get(channel)
+      if (!set) {
+        set = new Set()
+        oneWayListeners.set(channel, set)
+      }
+      set.add(listener)
+    },
+    off(channel, listener) {
+      const set = oneWayListeners.get(channel)
+      if (!set) return
+      set.delete(listener)
+      if (set.size === 0) oneWayListeners.delete(channel)
     },
   }
 
@@ -233,6 +248,12 @@ export function createTestRuntime(options: CreateTestRuntimeOptions = {}): TestR
 
   const getHandler = () => {
     for (const handler of handlers.values()) return handler
+    return undefined
+  }
+  const getOneWayListeners = () => {
+    for (const set of oneWayListeners.values()) {
+      if (set.size > 0) return set
+    }
     return undefined
   }
 
@@ -267,6 +288,29 @@ export function createTestRuntime(options: CreateTestRuntimeOptions = {}): TestR
       },
       listen(listener) {
         return sender.addMessageListener(listener)
+      },
+      send(message: unknown) {
+        if (sender.isDestroyed()) return
+        const listeners = getOneWayListeners()
+        if (!listeners) return
+        const clonedMessage = cloneSyncTree(message, 'ipc.send')
+        const fakeEvent = {
+          sender: sender as unknown as WebContents,
+          senderFrame: isMainFrame ? sender.mainFrame : subFrame,
+          frameId: isMainFrame ? 0 : 1,
+        } as unknown as IpcMainEvent
+        queueMicrotask(() => {
+          if (sender.isDestroyed()) return
+          const active = getOneWayListeners()
+          if (!active) return
+          for (const listener of [...active]) {
+            try {
+              listener(fakeEvent, clonedMessage)
+            } catch {
+              // Ignore listener failures on best-effort one-way messages.
+            }
+          }
+        })
       },
     })
 

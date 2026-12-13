@@ -9,11 +9,13 @@ export {
   type AnyMainStore,
   type AuthorizationContext,
   type AuthorizationRequestType,
+  type BackpressureOptions,
   type CommitBatchingStrategy,
   type CreateRuntimeOptions,
   type IpcMainLike,
   type MirelRuntime,
   type MirelRuntimeErrorEvent,
+  type RegisterStoreOptions,
 } from './main/runtime'
 export {
   MainScopedStore,

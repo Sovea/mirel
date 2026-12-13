@@ -405,6 +405,9 @@ describe('RendererStore (createStore)', () => {
         called.push('RESYNC')
         return { ok: true }
       },
+      ack: () => {
+        called.push('ACK')
+      },
       action: async () => {
         called.push('ACTION')
         return { ok: true }
@@ -456,7 +459,8 @@ describe('RendererStore (createStore)', () => {
       store: 's',
       commandId: 'c',
     })
-    expect(called).toEqual(['SUBSCRIBE', 'RESYNC', 'UNSUBSCRIBE', 'ACTION', 'CANCEL_ACTION'])
+    transport.send?.({ ...subscription, type: 'ACK', streamId: 'st', revision: 1 })
+    expect(called).toEqual(['SUBSCRIBE', 'RESYNC', 'UNSUBSCRIBE', 'ACTION', 'CANCEL_ACTION', 'ACK'])
   })
 
   test('enforces visibleThroughRevision barrier on action failures and rejects when hostEpoch changes', async () => {

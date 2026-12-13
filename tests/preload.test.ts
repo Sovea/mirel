@@ -21,6 +21,7 @@ const electronMock = vi.hoisted(() => {
       on: vi.fn((channel: string, listener: (event: unknown, message: unknown) => void) => {
         ipcListeners.set(channel, listener)
       }),
+      send: vi.fn(),
       invoke: vi.fn(async () => {
         if (rejectInvoke) throw new Error('ipc failed')
         return { ok: true }
@@ -41,6 +42,7 @@ test('exposeBridge and createBridge validate requests, handle transport errors, 
   const bridge = electronMock.bridges.get('__mirel__') as BridgeApi
   expect(bridge).toBeDefined()
   expect(Object.keys(bridge).sort()).toEqual([
+    'ack',
     'action',
     'cancelAction',
     'listen',
@@ -127,6 +129,19 @@ test('exposeBridge and createBridge validate requests, handle transport errors, 
       requestId: 'req-2',
     }),
   ).resolves.toEqual({ ok: true })
+  bridge.ack({
+    type: 'ACK',
+    subscriptionId: 'sub-1',
+    protocolVersion: 1,
+    contractVersion: 1,
+    store: 'store',
+    streamId: 'stream-1',
+    revision: 7,
+  })
+  expect(electronMock.ipcRenderer.send).toHaveBeenCalledWith(
+    '@sovea/mirel:mirel:ack',
+    expect.objectContaining({ type: 'ACK', subscriptionId: 'sub-1', streamId: 'stream-1', revision: 7 }),
+  )
   await expect(
     bridge.action({
       type: 'ACTION',
@@ -179,6 +194,7 @@ test('BridgeHub multiplexes a single bridge.listen lazily across multiple Render
     subscribe: rawBridge.subscribe,
     unsubscribe: rawBridge.unsubscribe,
     resync: rawBridge.resync,
+    ack: rawBridge.ack,
     action: rawBridge.action,
     cancelAction: rawBridge.cancelAction,
     listen: listenSpy,

@@ -2,10 +2,12 @@ import { type WireChange, applyWireChangeGroups } from '../internal/changes'
 import type { RendererDiagnosticEvent } from '../internal/diagnostics'
 import { MirelError, deserializeError, isSerializedMirelError } from '../internal/errors'
 import {
+  type AckRequest,
   COMMIT_GRACE_MS,
   type CommitsMessage,
   PROTOCOL_VERSION,
   type ResyncRequest,
+  type ResyncRequiredMessage,
   type SnapshotMessage,
   type StreamClosedMessage,
   type SubscribeRequest,
@@ -188,6 +190,7 @@ export class Mirror {
     const requestId = createId()
     const hostEpoch = this.#hostEpoch
     const streamId = this.#streamId
+    const lastRevision = hostEpoch ? this.#revision : undefined
     this.#stopTimer()
     // Only results known before this request constrain its snapshot.
     const pending = { requestId, hostEpoch, minRevision: Math.max(this.#revision, this.#knownRevision) }
@@ -215,7 +218,14 @@ export class Mirror {
         ...envelope(this.name, this.version),
         subscriptionId: this.#subscriptionId,
         requestId,
-        ...(error ? { type: 'RESYNC', hostEpoch, streamId } : { type: 'SUBSCRIBE' }),
+        ...(error
+          ? {
+              type: 'RESYNC',
+              hostEpoch,
+              streamId,
+              ...(lastRevision !== undefined ? { lastRevision } : {}),
+            }
+          : { type: 'SUBSCRIBE' }),
       }
       this.#waitForSnapshot(requestId, false)
       void this.transport.request(request).then(
@@ -302,7 +312,42 @@ export class Mirror {
     }
     if (input.type === 'SNAPSHOT') this.#handleSnapshot(input as unknown as SnapshotMessage)
     else if (input.type === 'COMMITS') this.#handleCommits(input as unknown as CommitsMessage)
-    else if (input.type === 'STREAM_CLOSED') this.#handleStreamClosed(input as unknown as StreamClosedMessage)
+    else if (input.type === 'RESYNC_REQUIRED') {
+      this.#handleResyncRequired(input as unknown as ResyncRequiredMessage)
+    } else if (input.type === 'STREAM_CLOSED') {
+      this.#handleStreamClosed(input as unknown as StreamClosedMessage)
+    }
+  }
+
+  #handleResyncRequired(message: ResyncRequiredMessage): void {
+    if (this.#phase !== 'ready' || !this.#hostEpoch || !this.#streamId) return
+    if (message.hostEpoch !== this.#hostEpoch || message.streamId !== this.#streamId) return
+    this.resync(
+      new MirelError('SYNC_FAILED', 'Main requested a resync due to backpressure.', {
+        reason: 'backpressure',
+      }),
+      'backpressure',
+    )
+  }
+
+  #sendAck(streamId: string, revision: number): void {
+    if (this.#closed || this.#streamId !== streamId) return
+    const ack: AckRequest = {
+      type: 'ACK',
+      ...envelope(this.name, this.version),
+      subscriptionId: this.#subscriptionId,
+      streamId,
+      revision,
+    }
+    try {
+      if (typeof this.transport.send === 'function') {
+        this.transport.send(ack)
+      } else {
+        void this.transport.request(ack).catch(() => {})
+      }
+    } catch {
+      // Acknowledgements are best-effort flow-control signals.
+    }
   }
 
   #handleStreamClosed(message: StreamClosedMessage): void {
@@ -337,11 +382,13 @@ export class Mirror {
       let nextRevision = message.revision
 
       const buffered = this.#pendingCommitMessages.splice(0)
+      let bufferedAckRequested = false
       for (const commits of buffered) {
         if (commits.hostEpoch !== message.hostEpoch || commits.streamId !== message.streamId) continue
         const applied = this.#applyCommitBatch(nextState, nextRevision, commits)
         nextState = applied.state
         nextRevision = applied.revision
+        if (commits.ackRequested) bufferedAckRequested = true
       }
 
       if (pending.hostEpoch === message.hostEpoch && nextRevision < pending.minRevision) {
@@ -365,6 +412,7 @@ export class Mirror {
         durationMs: performance.now() - started,
       })
       this.#publish('ready')
+      if (bufferedAckRequested) this.#sendAck(message.streamId, nextRevision)
     } catch (error) {
       if (this.#phase === 'resyncing') {
         this.fail(toMirelError(error, 'SYNC_FAILED'), 'invalid-stream')
@@ -406,7 +454,10 @@ export class Mirror {
     const started = diagnostics ? performance.now() : 0
     try {
       const applied = this.#applyCommitBatch(this.#data!, this.#revision, message)
-      if (!applied.changed) return
+      if (!applied.changed) {
+        if (message.ackRequested) this.#sendAck(message.streamId, this.#revision)
+        return
+      }
       diagnostics?.({
         type: 'commit:applied',
         revision: applied.revision,
@@ -430,6 +481,7 @@ export class Mirror {
         }
       }
       this.#publish('ready')
+      if (message.ackRequested) this.#sendAck(message.streamId, this.#revision)
     } catch (error) {
       this.resync(error)
     }

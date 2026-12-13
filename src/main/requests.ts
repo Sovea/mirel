@@ -1,7 +1,7 @@
 import { MirelError } from '../internal/errors'
 import type { RendererRequest } from '../internal/protocol'
 
-function operationKey(sender: number, store: string, id: string): string {
+export function operationKey(sender: number, store: string, id: string): string {
   return JSON.stringify([sender, store, id])
 }
 

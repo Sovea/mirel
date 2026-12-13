@@ -1,28 +1,43 @@
 import { createRequire } from 'node:module'
-import type { IpcMainInvokeEvent, WebContents, WebFrameMain } from 'electron'
+import type { IpcMainEvent, IpcMainInvokeEvent, WebContents, WebFrameMain } from 'electron'
 import { squashCommitBatch } from '../internal/changes'
 import { type MainDiagnosticEvent, createDiagnostics } from '../internal/diagnostics'
 import { MirelError, type SerializedMirelError, serializeError } from '../internal/errors'
 import {
+  type AckRequest,
   type ActionRequest,
   type ActionResultMessage,
   type Commit,
   DEFAULT_NAMESPACE,
-  MAX_BATCH_INTERVAL_MS,
   type MainMessage,
   PROTOCOL_VERSION,
   type RendererRequest,
   type RequestResult,
-  isBatchInterval,
+  ackChannel,
   messageChannel,
   requestChannel,
 } from '../internal/protocol'
 import { type SyncRecord, assertSyncValue, cloneSyncTree } from '../internal/sync-value'
 import { isValidScopeId } from '../internal/types'
+import {
+  type CommitBatchingStrategy,
+  MICROTASK_BATCHING,
+  type ResolvedBatchingPolicy,
+  resolveBatchingPolicy,
+} from './batching'
 import { type DefaultStoreRegistrationTarget, bindDefaultRegistryHooks } from './default-registry'
-import { Requests, guard, throwIfAborted } from './requests'
+import { Requests, guard, operationKey, throwIfAborted } from './requests'
 import { type MainScopedStore, getScopedStoreInternal, isMainScopedStore } from './scoped'
-import { type MainStore, getHostEpoch, invokeHostAction, isMainStore, subscribeHostCommits } from './store'
+import {
+  type MainStore,
+  getHostEpoch,
+  getStoreBatching,
+  invokeHostAction,
+  isMainStore,
+  subscribeHostCommits,
+} from './store'
+
+export type { CommitBatchingStrategy } from './batching'
 
 /**
  * Union of Main-process store types accepted by {@link createRuntime} and {@link MirelRuntime.register}.
@@ -65,27 +80,32 @@ export interface MirelRuntimeErrorEvent {
 export interface IpcMainLike {
   handle(channel: string, listener: (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown): void
   removeHandler(channel: string): void
+  on?(channel: string, listener: (event: IpcMainEvent, ...args: unknown[]) => void): void
+  off?(channel: string, listener: (event: IpcMainEvent, ...args: unknown[]) => void): void
+  removeListener?(channel: string, listener: (event: IpcMainEvent, ...args: unknown[]) => void): void
 }
 
 /**
- * Commit batching strategy for outbound IPC `COMMITS` payloads.
+ * Per-subscriber sliding-window backpressure settings protecting Main and slow/occluded Renderers.
  */
-export type CommitBatchingStrategy =
-  | 'microtask'
-  | {
-      readonly intervalMs: number
-      /**
-       * When `true`, the first commit after an idle interval flushes on the next microtask
-       * and subsequent commits within `intervalMs` are coalesced into one timed flush.
-       * Defaults to `false`.
-       */
-      readonly leading?: boolean
-      /**
-       * Optional upper bound on queued logical commits before flushing early.
-       * Must be a positive safe integer when provided.
-       */
-      readonly maxBatchSize?: number
-    }
+export interface BackpressureOptions {
+  /** Maximum unacknowledged `COMMITS` batches in flight per subscriber before pausing sends. Defaults to `64`. */
+  readonly maxInFlight?: number
+  /** Maximum logical commits queued for a paused subscriber before triggering overflow handling. Defaults to `256`. */
+  readonly maxPendingCommits?: number
+  /** Maximum squashed changes retained for a paused subscriber before triggering overflow handling. Defaults to `4096`. */
+  readonly maxPendingChanges?: number
+  /** Strategy when a paused subscriber exceeds its pending budget. Defaults to `'resync'`. */
+  readonly onOverflow?: 'resync' | 'disconnect'
+}
+
+/**
+ * Per-registration options for {@link MirelRuntime.register}.
+ */
+export interface RegisterStoreOptions {
+  /** Overrides both the store's own `batching` setting and the runtime's default `batching` strategy. */
+  readonly batching?: CommitBatchingStrategy
+}
 
 /**
  * Options for {@link createRuntime} and {@link configureMain}.
@@ -95,8 +115,14 @@ export interface CreateRuntimeOptions {
   readonly stores?: readonly AnyMainStore[]
   /** Optional policy tightening access by WebContents, URL, store, and action. Never bypasses the main-frame check. */
   readonly authorize?: (context: AuthorizationContext) => boolean | Promise<boolean>
-  /** Controls how logical commits are grouped into IPC payloads. Defaults to `'microtask'`. */
+  /** Default commit batching policy for stores that do not specify their own. Defaults to `'microtask'`. */
   readonly batching?: CommitBatchingStrategy
+  /**
+   * Sliding-window backpressure policy preventing slow or occluded renderers from accumulating unbounded IPC queues.
+   * Enabled by default (`maxInFlight: 64, maxPendingCommits: 256, maxPendingChanges: 4096, onOverflow: 'resync'`).
+   * Set to `false` to disable flow control.
+   */
+  readonly backpressure?: BackpressureOptions | false
   /** Namespace isolating IPC channels when running multiple independent runtimes. Defaults to `'mirel'`. */
   readonly namespace?: string
   /** Optional `ipcMain` implementation (defaults to Electron's `ipcMain`). */
@@ -112,13 +138,21 @@ export interface CreateRuntimeOptions {
  */
 export interface MirelRuntime {
   /** Dynamically registers a singleton or scoped store and returns a disposer that unregisters it. */
-  register(store: AnyMainStore): () => void
+  register(store: AnyMainStore, options?: RegisterStoreOptions): () => void
   /** Unregisters a singleton or scoped store by name, notifying active subscribers with `STREAM_CLOSED`. */
   unregister(name: string): boolean
   /** Disconnects a WebContents from all stores and aborts its in-flight actions. */
   disconnect(webContentsId: number): void
   /** Disposes the runtime, detaches all IPC/WebContents listeners, and aborts in-flight actions. */
   dispose(): void
+}
+
+interface ResolvedBackpressurePolicy {
+  readonly maxInFlight: number
+  readonly ackInterval: number
+  readonly maxPendingCommits: number
+  readonly maxPendingChanges: number
+  readonly onOverflow: 'resync' | 'disconnect'
 }
 
 interface ScopeBinding {
@@ -128,6 +162,7 @@ interface ScopeBinding {
 
 interface StoreEntry {
   readonly store: MainStore
+  readonly batching: ResolvedBatchingPolicy
   readonly scope?: ScopeBinding
   disposeCommits: () => void
   readonly subscribers: Set<Subscriber>
@@ -150,6 +185,11 @@ interface Subscriber {
   initializing: boolean
   snapshotRevision: number
   active: boolean
+  readonly inFlightRevisions: number[]
+  pendingCommits: Commit[]
+  pendingLogicalCommits: number
+  paused: boolean
+  overflowed: boolean
 }
 
 const activeChannelsByIpc = new WeakMap<IpcMainLike, Set<string>>()
@@ -275,6 +315,7 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
   const namespace = options.namespace ?? DEFAULT_NAMESPACE
   const reqChannel = requestChannel(namespace)
   const msgChannel = messageChannel(namespace)
+  const ackCh = ackChannel(namespace)
   const ipc = options.ipcMain ?? resolveDefaultIpcMain()
   const diagnostics = createDiagnostics(options.diagnostics)
 
@@ -288,29 +329,8 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
       'stores must be an array of MainStore or MainScopedStore instances.',
     )
   }
-  let batchIntervalMs: number | undefined
-  let batchLeading = false
-  let batchMaxSize: number | undefined
-  if (options.batching !== undefined && options.batching !== 'microtask') {
-    batchIntervalMs = options.batching?.intervalMs
-    if (!isBatchInterval(batchIntervalMs)) {
-      throw new MirelError(
-        'INVALID_CONTRACT',
-        `batching.intervalMs must be between 0 and ${MAX_BATCH_INTERVAL_MS}.`,
-      )
-    }
-    if (options.batching.leading !== undefined && typeof options.batching.leading !== 'boolean') {
-      throw new MirelError('INVALID_CONTRACT', 'batching.leading must be a boolean.')
-    }
-    batchLeading = options.batching.leading ?? false
-    if (
-      options.batching.maxBatchSize !== undefined &&
-      (!Number.isSafeInteger(options.batching.maxBatchSize) || options.batching.maxBatchSize < 1)
-    ) {
-      throw new MirelError('INVALID_CONTRACT', 'batching.maxBatchSize must be a positive safe integer.')
-    }
-    batchMaxSize = options.batching.maxBatchSize
-  }
+  const defaultBatching = resolveBatchingPolicy(options.batching, MICROTASK_BATCHING)
+  const backpressure = resolveBackpressurePolicy(options.backpressure)
 
   const stores = new Map<string, StoreEntry>()
   const scopes = new Map<string, { manager: MainScopedStore }>()
@@ -319,13 +339,22 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
   const bySender = new Map<number, Set<Subscriber>>()
   const trackedSenders = new Map<number, () => void>()
   let disposed = false
+  let requestHandlerAttached = false
+  let ackListenerAttached = false
 
   try {
     for (const item of options.stores ?? []) {
       register(item)
     }
     ipc.handle(reqChannel, handleRequest)
+    requestHandlerAttached = true
+    if (typeof ipc.on === 'function') {
+      ipc.on(ackCh, handleAckEvent)
+      ackListenerAttached = true
+    }
   } catch (error) {
+    if (ackListenerAttached) detachAckListener()
+    if (requestHandlerAttached) ipc.removeHandler(reqChannel)
     for (const { manager: scope } of scopes.values()) getScopedStoreInternal(scope).detachRuntime()
     scopes.clear()
     for (const entry of stores.values()) {
@@ -356,26 +385,37 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
     dispose,
   }
 
-  function register(target: AnyMainStore): () => void {
+  function register(target: AnyMainStore, registerOptions?: RegisterStoreOptions): () => void {
     assertRuntimeActive()
+    if (registerOptions !== undefined && (typeof registerOptions !== 'object' || registerOptions === null)) {
+      throw new MirelError('INVALID_CONTRACT', 'register() options must be an object.')
+    }
+    const batchingOverride =
+      registerOptions?.batching !== undefined ? resolveBatchingPolicy(registerOptions.batching) : undefined
     if (isMainStore(target)) {
-      return registerSingletonInternal(target)
+      return registerSingletonInternal(target, undefined, batchingOverride)
     }
     if (isMainScopedStore(target)) {
-      return registerScopeInternal(target)
+      return registerScopeInternal(target, batchingOverride)
     }
     throw new MirelError('INVALID_CONTRACT', 'register() received an invalid store.')
   }
 
-  function registerSingletonInternal(store: MainStore, scope?: ScopeBinding): () => void {
+  function registerSingletonInternal(
+    store: MainStore,
+    scope?: ScopeBinding,
+    batchingOverride?: ResolvedBatchingPolicy,
+  ): () => void {
     if (store.disposed) {
       throw new MirelError('ALREADY_DISPOSED', `Store "${store.name}" has been disposed.`)
     }
     if (stores.has(store.name) || scopes.has(store.name)) {
       throw new MirelError('DUPLICATE_STORE', `Store "${store.name}" is registered more than once.`)
     }
+    const batching = batchingOverride ?? getStoreBatching(store) ?? defaultBatching
     const entry: StoreEntry = {
       store,
+      batching,
       ...(scope ? { scope } : {}),
       disposeCommits: () => {},
       subscribers: new Set(),
@@ -392,7 +432,10 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
     }
   }
 
-  function registerScopeInternal(manager: MainScopedStore): () => void {
+  function registerScopeInternal(
+    manager: MainScopedStore,
+    batchingOverride?: ResolvedBatchingPolicy,
+  ): () => void {
     if (manager.disposed) {
       throw new MirelError('ALREADY_DISPOSED', `Scoped store "${manager.name}" has been disposed.`)
     }
@@ -400,9 +443,10 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
       throw new MirelError('DUPLICATE_STORE', `Scoped store "${manager.name}" is registered more than once.`)
     }
     const internal = getScopedStoreInternal(manager)
+    const effectiveOverride = batchingOverride ?? internal.batching
     internal.attachRuntime({
       registerInstance(scopeId, store) {
-        if (!disposed) registerSingletonInternal(store, { manager, scopeId })
+        if (!disposed) registerSingletonInternal(store, { manager, scopeId }, effectiveOverride)
       },
       unregisterInstance(storeName) {
         if (!disposed) unregisterStoreInternal(storeName)
@@ -486,6 +530,13 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
     let attempt: ReturnType<Requests['begin']> | undefined
     try {
       if (disposed) throw new MirelError('TRANSPORT_DISCONNECTED', 'The Mirel runtime has been disposed.')
+      if (isRecord(input) && input.type === 'ACK') {
+        assertMainFrame(event)
+        // Preserve asynchronous IPC ordering so an ACK never re-enters an in-flight delivery loop synchronously.
+        await Promise.resolve()
+        handleAckMessage(event.sender, input)
+        return { ok: true }
+      }
       const request = parseRequest(input)
       requestStore = request.store
       if (request.type === 'ACTION') requestAction = request.action
@@ -702,6 +753,11 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
       initializing: true,
       snapshotRevision: store.revision,
       active: true,
+      inFlightRevisions: [],
+      pendingCommits: [],
+      pendingLogicalCommits: 0,
+      paused: false,
+      overflowed: false,
     }
     let group = bySender.get(sender.id)
     if (!group) {
@@ -719,7 +775,7 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
       const state = store.getState() as SyncRecord
       const sent = send(subscriber, {
         type: 'SNAPSHOT',
-        ...(batchIntervalMs !== undefined ? { batchIntervalMs } : {}),
+        ...(entry.batching.intervalMs !== undefined ? { batchIntervalMs: entry.batching.intervalMs } : {}),
         protocolVersion: PROTOCOL_VERSION,
         contractVersion: store.version,
         store: store.name,
@@ -750,7 +806,7 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
     let hasSteady = false
     let hasInitializing = false
     for (const subscriber of entry.subscribers) {
-      if (!subscriber.active) continue
+      if (!subscriber.active || subscriber.overflowed) continue
       hasActive = true
       if (subscriber.initializing) hasInitializing = true
       else hasSteady = true
@@ -759,7 +815,11 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
     if (!hasActive) return
     entry.queuedCommits.push(commit)
     if (!hasSteady) return
-    if (batchMaxSize !== undefined && !hasInitializing && entry.queuedCommits.length >= batchMaxSize) {
+    if (
+      entry.batching.maxBatchSize !== undefined &&
+      !hasInitializing &&
+      entry.queuedCommits.length >= entry.batching.maxBatchSize
+    ) {
       flushStore(entry)
       return
     }
@@ -777,8 +837,8 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
       entry.queuedCommits.length = 0
       return
     }
-    if (batchLeading && batchIntervalMs !== undefined) {
-      entry.cooldownUntil = Date.now() + batchIntervalMs
+    if (entry.batching.leading && entry.batching.intervalMs !== undefined) {
+      entry.cooldownUntil = Date.now() + entry.batching.intervalMs
     }
     const started = diagnostics ? performance.now() : 0
     let messages = 0
@@ -786,37 +846,37 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
     const rawCommits = entry.queuedCommits.splice(0)
     const firstBaseRevision = rawCommits[0]!.baseRevision
     const lastRevision = rawCommits[rawCommits.length - 1]!.revision
-    const contractVersion = entry.store.version
-    const storeName = entry.store.name
-    const hostEpoch = getHostEpoch(entry.store)
     let squashedAll: readonly Commit[] | undefined
 
     for (const subscriber of [...entry.subscribers]) {
-      if (!subscriber.active || subscriber.initializing) continue
+      if (!subscriber.active || subscriber.initializing || subscriber.overflowed) continue
       if (lastRevision <= subscriber.snapshotRevision) continue
 
       let payloadCommits: readonly Commit[]
+      let logicalCount: number
       if (subscriber.snapshotRevision <= firstBaseRevision) {
         squashedAll ??= squashCommitBatch(rawCommits)
         payloadCommits = squashedAll
+        logicalCount = rawCommits.length
       } else {
         const startIndex = rawCommits.findIndex((commit) => commit.revision > subscriber.snapshotRevision)
         if (startIndex === -1) continue
         payloadCommits = squashCommitBatch(rawCommits.slice(startIndex))
+        logicalCount = rawCommits.length - startIndex
       }
 
-      const sent = send(subscriber, {
-        type: 'COMMITS',
-        protocolVersion: PROTOCOL_VERSION,
-        contractVersion,
-        store: storeName,
-        hostEpoch,
-        streamId: subscriber.streamId,
-        commits: payloadCommits,
-      })
+      if (
+        backpressure &&
+        (subscriber.paused || subscriber.inFlightRevisions.length >= backpressure.maxInFlight)
+      ) {
+        queuePausedCommits(subscriber, payloadCommits, logicalCount)
+        continue
+      }
+
+      const sent = deliverCommits(subscriber, payloadCommits)
       if (diagnostics && sent) {
         messages++
-        for (const commit of payloadCommits) changes += commit.changes.length
+        changes += countCommitChanges(payloadCommits)
       }
     }
     diagnostics?.({
@@ -829,6 +889,127 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
     })
   }
 
+  function deliverCommits(subscriber: Subscriber, payloadCommits: readonly Commit[]): boolean {
+    if (!subscriber.active || payloadCommits.length === 0) return false
+    const lastRevision = payloadCommits[payloadCommits.length - 1]!.revision
+    let ackRequested = false
+    if (backpressure) {
+      const nextInFlight = subscriber.inFlightRevisions.length + 1
+      ackRequested = nextInFlight % backpressure.ackInterval === 0 || nextInFlight >= backpressure.maxInFlight
+      subscriber.inFlightRevisions.push(lastRevision)
+    }
+    const sent = send(subscriber, {
+      type: 'COMMITS',
+      protocolVersion: PROTOCOL_VERSION,
+      contractVersion: subscriber.store.version,
+      store: subscriber.store.name,
+      hostEpoch: getHostEpoch(subscriber.store),
+      streamId: subscriber.streamId,
+      commits: payloadCommits,
+      ...(ackRequested ? { ackRequested: true as const } : {}),
+    })
+    return sent
+  }
+
+  function queuePausedCommits(
+    subscriber: Subscriber,
+    payloadCommits: readonly Commit[],
+    logicalCount: number,
+  ): void {
+    if (!backpressure || !subscriber.active || subscriber.overflowed) return
+    if (!subscriber.paused) {
+      subscriber.paused = true
+      diagnostics?.({
+        type: 'subscriber:backpressure',
+        action: 'pause',
+        pendingCommits: 0,
+        inFlight: subscriber.inFlightRevisions.length,
+      })
+    }
+    subscriber.pendingCommits.push(...payloadCommits)
+    subscriber.pendingLogicalCommits += logicalCount
+    if (subscriber.pendingCommits.length > 1) {
+      subscriber.pendingCommits = [...squashCommitBatch(subscriber.pendingCommits)]
+    }
+    const pendingChanges = countCommitChanges(subscriber.pendingCommits)
+    if (
+      subscriber.pendingLogicalCommits > backpressure.maxPendingCommits ||
+      pendingChanges > backpressure.maxPendingChanges
+    ) {
+      subscriber.pendingCommits.length = 0
+      subscriber.pendingLogicalCommits = 0
+      subscriber.overflowed = true
+      if (backpressure.onOverflow === 'disconnect') {
+        diagnostics?.({
+          type: 'subscriber:backpressure',
+          action: 'disconnect',
+          pendingCommits: 0,
+          inFlight: subscriber.inFlightRevisions.length,
+        })
+        sendStreamClosed(
+          subscriber,
+          boundaryError(
+            new MirelError('SLOW_CONSUMER', 'Subscriber fell too far behind and was disconnected.'),
+          ),
+        )
+        removeSubscriber(subscriber)
+      } else {
+        diagnostics?.({
+          type: 'subscriber:backpressure',
+          action: 'resync',
+          pendingCommits: 0,
+          inFlight: subscriber.inFlightRevisions.length,
+        })
+        sendResyncRequired(subscriber)
+      }
+    }
+  }
+
+  function handleAckEvent(event: IpcMainEvent, input: unknown): void {
+    if (disposed || !event?.sender || event.sender.isDestroyed()) return
+    if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame) return
+    handleAckMessage(event.sender, input)
+  }
+
+  function handleAckMessage(sender: WebContents, input: unknown): void {
+    if (disposed || !backpressure || sender.isDestroyed()) return
+    const ack = tryParseAck(input)
+    if (!ack) return
+    const key = operationKey(sender.id, ack.store, ack.subscriptionId)
+    const subscriber = subscribers.get(key)
+    if (
+      !subscriber ||
+      !subscriber.active ||
+      subscriber.initializing ||
+      subscriber.overflowed ||
+      subscriber.streamId !== ack.streamId ||
+      subscriber.store.version !== ack.contractVersion
+    ) {
+      return
+    }
+    const inFlight = subscriber.inFlightRevisions
+    let acknowledged = 0
+    while (acknowledged < inFlight.length && inFlight[acknowledged]! <= ack.revision) {
+      acknowledged += 1
+    }
+    if (acknowledged > 0) inFlight.splice(0, acknowledged)
+
+    if (subscriber.paused && inFlight.length < backpressure.maxInFlight) {
+      const pending = subscriber.pendingCommits
+      const pendingLogical = subscriber.pendingLogicalCommits
+      subscriber.pendingCommits = []
+      subscriber.pendingLogicalCommits = 0
+      subscriber.paused = false
+      diagnostics?.({
+        type: 'subscriber:backpressure',
+        action: 'resume',
+        pendingCommits: pendingLogical,
+        inFlight: inFlight.length,
+      })
+      if (pending.length > 0) deliverCommits(subscriber, pending)
+    }
+  }
+
   function scheduleStoreFlush(entry: StoreEntry): void {
     if (entry.flushScheduled || entry.subscribers.size === 0 || disposed) return
     entry.flushScheduled = true
@@ -838,8 +1019,8 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
       flushStore(entry)
     }
 
-    if (batchIntervalMs !== undefined) {
-      if (batchLeading) {
+    if (entry.batching.intervalMs !== undefined) {
+      if (entry.batching.leading) {
         const remaining = entry.cooldownUntil - Date.now()
         if (remaining <= 0) {
           queueMicrotask(run)
@@ -848,7 +1029,7 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
         entry.flushTimer = setTimeout(run, remaining)
         return
       }
-      entry.flushTimer = setTimeout(run, batchIntervalMs)
+      entry.flushTimer = setTimeout(run, entry.batching.intervalMs)
     } else {
       queueMicrotask(run)
     }
@@ -863,6 +1044,19 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
       entry.flushTimer = undefined
     }
     entry.queuedCommits.length = 0
+  }
+
+  function sendResyncRequired(subscriber: Subscriber): void {
+    send(subscriber, {
+      type: 'RESYNC_REQUIRED',
+      protocolVersion: PROTOCOL_VERSION,
+      contractVersion: subscriber.store.version,
+      store: subscriber.store.name,
+      subscriptionId: subscriber.subscriptionId,
+      hostEpoch: getHostEpoch(subscriber.store),
+      streamId: subscriber.streamId,
+      reason: 'backpressure',
+    })
   }
 
   function sendStreamClosed(subscriber: Subscriber, error: SerializedMirelError): void {
@@ -965,6 +1159,11 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
   function removeSubscriber(subscriber: Subscriber): void {
     if (!subscriber.active) return
     subscriber.active = false
+    subscriber.inFlightRevisions.length = 0
+    subscriber.pendingCommits.length = 0
+    subscriber.pendingLogicalCommits = 0
+    subscriber.paused = false
+    subscriber.overflowed = false
     if (subscribers.get(subscriber.key) === subscriber) {
       subscribers.delete(subscriber.key)
       diagnostics?.({ type: 'subscription:close', subscribers: subscribers.size })
@@ -997,6 +1196,7 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
     }
 
     activeChannelsByIpc.get(ipc)?.delete(reqChannel)
+    if (ackListenerAttached) detachAckListener()
     ipc.removeHandler(reqChannel)
     for (const { manager: scope } of scopes.values()) {
       getScopedStoreInternal(scope).detachRuntime()
@@ -1012,6 +1212,12 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
     for (const detach of trackedSenders.values()) detach()
     trackedSenders.clear()
     onDisposed?.()
+  }
+
+  function detachAckListener(): void {
+    ackListenerAttached = false
+    if (typeof ipc.off === 'function') ipc.off(ackCh, handleAckEvent)
+    else if (typeof ipc.removeListener === 'function') ipc.removeListener(ackCh, handleAckEvent)
   }
 
   function assertRuntimeActive(): void {
@@ -1055,7 +1261,7 @@ function parseSubscriptionId(value: unknown): string {
   return value
 }
 
-function parseRequest(input: unknown): RendererRequest {
+function parseRequest(input: unknown): Exclude<RendererRequest, AckRequest> {
   if (!isRecord(input)) throw new MirelError('INVALID_MESSAGE', 'IPC request must be an object.')
   if (input.protocolVersion !== PROTOCOL_VERSION) {
     throw new MirelError('PROTOCOL_MISMATCH', 'Unsupported protocol version.')
@@ -1104,6 +1310,12 @@ function parseRequest(input: unknown): RendererRequest {
       if (input.hostEpoch !== undefined && typeof input.hostEpoch !== 'string') {
         throw new MirelError('INVALID_MESSAGE', 'hostEpoch must be a string.')
       }
+      if (
+        input.lastRevision !== undefined &&
+        (!Number.isSafeInteger(input.lastRevision) || (input.lastRevision as number) < 0)
+      ) {
+        throw new MirelError('INVALID_MESSAGE', 'lastRevision must be a non-negative safe integer.')
+      }
       return {
         ...base,
         type: 'RESYNC',
@@ -1111,6 +1323,7 @@ function parseRequest(input: unknown): RendererRequest {
         requestId: input.requestId,
         ...(input.hostEpoch !== undefined ? { hostEpoch: input.hostEpoch } : {}),
         ...(input.streamId !== undefined ? { streamId: input.streamId } : {}),
+        ...(input.lastRevision !== undefined ? { lastRevision: input.lastRevision as number } : {}),
       }
     case 'ACTION':
       if (
@@ -1163,6 +1376,77 @@ function createId(): string {
   return (
     globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
   )
+}
+
+function resolveBackpressurePolicy(
+  input: BackpressureOptions | false | undefined,
+): ResolvedBackpressurePolicy | undefined {
+  if (input === false) return undefined
+  if (input !== undefined && (typeof input !== 'object' || input === null)) {
+    throw new MirelError('INVALID_CONTRACT', 'backpressure must be false or an options object.')
+  }
+  const maxInFlight = input?.maxInFlight ?? 64
+  if (!Number.isSafeInteger(maxInFlight) || maxInFlight < 1) {
+    throw new MirelError('INVALID_CONTRACT', 'backpressure.maxInFlight must be a positive safe integer.')
+  }
+  const maxPendingCommits = input?.maxPendingCommits ?? 256
+  if (!Number.isSafeInteger(maxPendingCommits) || maxPendingCommits < 1) {
+    throw new MirelError(
+      'INVALID_CONTRACT',
+      'backpressure.maxPendingCommits must be a positive safe integer.',
+    )
+  }
+  const maxPendingChanges = input?.maxPendingChanges ?? 4_096
+  if (!Number.isSafeInteger(maxPendingChanges) || maxPendingChanges < 1) {
+    throw new MirelError(
+      'INVALID_CONTRACT',
+      'backpressure.maxPendingChanges must be a positive safe integer.',
+    )
+  }
+  const onOverflow = input?.onOverflow ?? 'resync'
+  if (onOverflow !== 'resync' && onOverflow !== 'disconnect') {
+    throw new MirelError('INVALID_CONTRACT', 'backpressure.onOverflow must be "resync" or "disconnect".')
+  }
+  return {
+    maxInFlight,
+    ackInterval: Math.max(1, Math.min(16, Math.ceil(maxInFlight / 2))),
+    maxPendingCommits,
+    maxPendingChanges,
+    onOverflow,
+  }
+}
+
+function tryParseAck(input: unknown): AckRequest | undefined {
+  if (!isRecord(input) || input.type !== 'ACK' || input.protocolVersion !== PROTOCOL_VERSION) return undefined
+  if (
+    typeof input.store !== 'string' ||
+    input.store.length === 0 ||
+    !Number.isSafeInteger(input.contractVersion) ||
+    typeof input.subscriptionId !== 'string' ||
+    input.subscriptionId.length === 0 ||
+    input.subscriptionId.length > 128 ||
+    typeof input.streamId !== 'string' ||
+    input.streamId.length === 0 ||
+    !Number.isSafeInteger(input.revision) ||
+    (input.revision as number) < 0
+  ) {
+    return undefined
+  }
+  return {
+    type: 'ACK',
+    protocolVersion: PROTOCOL_VERSION,
+    contractVersion: input.contractVersion as number,
+    store: input.store,
+    subscriptionId: input.subscriptionId,
+    streamId: input.streamId,
+    revision: input.revision as number,
+  }
+}
+
+function countCommitChanges(commits: readonly Commit[]): number {
+  let total = 0
+  for (const commit of commits) total += commit.changes.length
+  return total
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

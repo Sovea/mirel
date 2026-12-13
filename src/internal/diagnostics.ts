@@ -19,6 +19,12 @@ export type MainDiagnosticEvent =
       readonly revision: number
       readonly durationMs: number
     }
+  | {
+      readonly type: 'subscriber:backpressure'
+      readonly action: 'pause' | 'resume' | 'resync' | 'disconnect'
+      readonly pendingCommits: number
+      readonly inFlight: number
+    }
 
 type Interrupted = 'timeout' | 'aborted' | 'interrupted'
 
@@ -51,7 +57,13 @@ export type RendererDiagnosticEvent =
   | {
       readonly type: 'sync:recovery'
       readonly revision: number
-      readonly reason: 'manual' | 'revision-timeout' | 'snapshot-timeout' | 'host-change' | 'invalid-stream'
+      readonly reason:
+        | 'manual'
+        | 'revision-timeout'
+        | 'snapshot-timeout'
+        | 'host-change'
+        | 'invalid-stream'
+        | 'backpressure'
     }
   | {
       readonly type: 'sync:stale'

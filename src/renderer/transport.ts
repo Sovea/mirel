@@ -1,6 +1,7 @@
 import { type RendererDiagnosticEvent, createDiagnostics } from '../internal/diagnostics'
 import { MirelError } from '../internal/errors'
 import {
+  type AckRequest,
   type BridgeApi,
   DEFAULT_NAMESPACE,
   type RendererRequest,
@@ -19,6 +20,8 @@ export type { MirelBridge } from '../internal/types'
 export interface Transport {
   request(request: unknown): Promise<unknown>
   listen(listener: (message: unknown) => void): () => void
+  /** Optional fire-and-forget channel used for lightweight flow-control acknowledgements. */
+  send?(message: unknown): void
 }
 
 /**
@@ -215,6 +218,7 @@ export function withStoreRouting(transport: Transport): Transport {
   const routed: Transport = {
     request: (request) => transport.request(request),
     listen: (listener) => hub.addBroadcast(listener),
+    ...(transport.send ? { send: (message: unknown) => transport.send!(message) } : {}),
   }
   storeListenAdapters.set(routed, (store, listener) => hub.addForStore(store, listener))
   return routed
@@ -251,6 +255,7 @@ function isBridgeApi(value: unknown): value is BridgeApi {
     typeof candidate.subscribe === 'function' &&
     typeof candidate.unsubscribe === 'function' &&
     typeof candidate.resync === 'function' &&
+    typeof candidate.ack === 'function' &&
     typeof candidate.action === 'function' &&
     typeof candidate.cancelAction === 'function' &&
     typeof candidate.listen === 'function' &&
@@ -315,6 +320,9 @@ export function createBridgeTransport(options: BridgeTransportOptions = {}): Tra
           return bridge.unsubscribe(typed)
         case 'RESYNC':
           return bridge.resync(typed)
+        case 'ACK':
+          bridge.ack(typed)
+          return Promise.resolve({ ok: true })
         case 'ACTION':
           return bridge.action(typed)
         case 'CANCEL_ACTION':
@@ -331,6 +339,15 @@ export function createBridgeTransport(options: BridgeTransportOptions = {}): Tra
     listen(listener) {
       const bridge = resolveBridgeApi(options)
       return getBridgeHub(bridge).addBroadcast(listener)
+    },
+    send(message) {
+      if (typeof message !== 'object' || message === null || !('type' in message)) return
+      if ((message as { readonly type?: unknown }).type !== 'ACK') return
+      try {
+        resolveBridgeApi(options).ack(message as AckRequest)
+      } catch {
+        // Acknowledgements are best-effort flow-control signals.
+      }
     },
   }
   bridgeSources.set(transport, options)

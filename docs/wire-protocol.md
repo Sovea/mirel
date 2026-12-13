@@ -8,7 +8,8 @@ Rebuild Main, Preload and Renderer together when updating the library.
 
 - `SUBSCRIBE`: establish demand and request a new stream with a renderer-generated `requestId` and `subscriptionId`.
 - `UNSUBSCRIBE`: use the same `subscriptionId` to release a stream or cancel a pending subscription before its first Snapshot.
-- `RESYNC`: abandon a stale/gapped stream and establish a new stream with a fresh `requestId` and the same `subscriptionId`.
+- `RESYNC`: abandon a stale/gapped stream and establish a new stream with a fresh `requestId`, the same `subscriptionId`, and optional `{ hostEpoch, streamId, lastRevision }` hints.
+- `ACK`: lightweight one-way flow-control acknowledgement (`{ subscriptionId, streamId, revision }`) sent over a dedicated one-way IPC channel (`ipcRenderer.send`, or falling back to `request()` on two-method custom transports) only when a `COMMITS` message sets `ackRequested: true`. Verified against active main-frame subscriptions without invoking `authorize()`.
 - `ACTION`: invoke a declared action with validated `args` and a unique `commandId`.
 - `CANCEL_ACTION`: request best-effort cancellation of a pending or running command owned by the same `WebContents` and store.
 
@@ -20,8 +21,9 @@ before authorization or scope creation. Actions and cancellations use `commandId
 ## Main pushes and responses
 
 - `SNAPSHOT`: `{ subscriptionId, hostEpoch, streamId, requestId, revision, state, batchIntervalMs? }` establishes a new baseline. Echoing `requestId` ensures an earlier in-flight Snapshot cannot hijack a newer `SUBSCRIBE` or `RESYNC`. Main includes the batch interval for timed flushes. An absent hint gives the renderer the default microtask timing.
-- `COMMITS`: carries ordered commits (or squashed Range Commits) for one `{ hostEpoch, streamId }`.
-- `STREAM_CLOSED`: `{ subscriptionId, hostEpoch?, streamId?, error }` notifies an active client that Main closed its stream (store unregistered, `disconnect()`, or runtime disposed).
+- `COMMITS`: carries ordered commits (or squashed Range Commits) for one `{ hostEpoch, streamId }`, with an optional `ackRequested: true` flag for sliding-window backpressure.
+- `RESYNC_REQUIRED`: `{ subscriptionId, hostEpoch, streamId, reason: 'backpressure' }` notifies a slow subscriber that its paused pending buffer overflowed and it should request a fresh `RESYNC` snapshot once ready.
+- `STREAM_CLOSED`: `{ subscriptionId, hostEpoch?, streamId?, error }` notifies an active client that Main closed its stream (store unregistered, `disconnect()`, `SLOW_CONSUMER` disconnect, or runtime disposed).
 - `ACTION_RESULT`: returns `{ ok, result | error, visibleThroughRevision, hostEpoch, commandId }`.
 
 A Mirror ignores snapshots and stream closures with a missing or mismatched

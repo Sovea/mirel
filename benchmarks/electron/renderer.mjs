@@ -35,6 +35,9 @@ const store = createStore('workload', {
         listener(message)
       })
     },
+    send(message) {
+      bridge.send?.(message)
+    },
   },
 })
 

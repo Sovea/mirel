@@ -9,6 +9,7 @@ import {
   formatScopedStoreName,
   normalizeVersion,
 } from '../internal/types'
+import { type CommitBatchingStrategy, type ResolvedBatchingPolicy, resolveBatchingPolicy } from './batching'
 import { notifyDefaultStoreCreated, notifyDefaultStoreDisposed } from './default-registry'
 import { MainStore, type MainStoreSet } from './store'
 
@@ -35,6 +36,11 @@ export interface CreateScopedStoreOptions<
    */
   readonly idleTtlMs?: number
   /**
+   * Optional per-store outbound commit batching override for all materialized instances of this scope.
+   * Overrides the runtime's default `batching` policy unless `runtime.register(scope, { batching })` specifies one.
+   */
+  readonly batching?: CommitBatchingStrategy
+  /**
    * Automatically registers this scoped store with the default Main runtime (lazy in Electron Main).
    * Set to `false` when managing registration manually via `createRuntime()`. Defaults to `true`.
    */
@@ -55,6 +61,7 @@ interface ScopedStoreInternal {
   notifyActive(scopeId: string): void
   notifyMaybeIdle(scopeId: string): void
   readonly idleTtlMs?: number
+  readonly batching?: ResolvedBatchingPolicy
 }
 
 const scopedStoreInternals = new WeakMap<object, ScopedStoreInternal>()
@@ -94,6 +101,7 @@ export class MainScopedStore<
     }
 
     const version = normalizeVersion(options.version)
+    const batching = options.batching !== undefined ? resolveBatchingPolicy(options.batching) : undefined
     if (typeof options.state === 'function') {
       this.#stateFactory = options.state as (scopeId: string) => State
     } else {
@@ -111,6 +119,7 @@ export class MainScopedStore<
 
     scopedStoreInternals.set(this, {
       idleTtlMs: options.idleTtlMs,
+      ...(batching ? { batching } : {}),
       attachRuntime: (hooks) => this.#attachRuntime(hooks),
       detachRuntime: () => this.#detachRuntime(),
       notifyActive: (scopeId) => this.#cancelIdleTimer(scopeId),
@@ -173,6 +182,7 @@ export class MainScopedStore<
             }
           : {}),
         version: this.version,
+        ...(this.#options.batching !== undefined ? { batching: this.#options.batching } : {}),
         autoRegister: false,
         onListenerError: this.#options.onListenerError,
       },

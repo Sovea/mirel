@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { MirelError, serializeError } from './internal/errors'
 import {
+  type AckRequest,
   type ActionRequest,
   type BridgeApi,
   type CancelActionRequest,
@@ -10,6 +11,7 @@ import {
   type ResyncRequest,
   type SubscribeRequest,
   type UnsubscribeRequest,
+  ackChannel,
   defaultBridgeKey,
   messageChannel,
   requestChannel,
@@ -75,12 +77,21 @@ export function createBridge(options: CreateBridgeOptions = {}): MirelBridge {
   const namespace = options.namespace ?? DEFAULT_NAMESPACE
   const reqChannel = requestChannel(namespace)
   const msgChannel = messageChannel(namespace)
+  const ackCh = ackChannel(namespace)
   const dispatcher = getChannelDispatcher(msgChannel)
 
   const api: BridgeApi = Object.freeze({
     subscribe: (request: SubscribeRequest) => invoke(reqChannel, request),
     unsubscribe: (request: UnsubscribeRequest) => invoke(reqChannel, request),
     resync: (request: ResyncRequest) => invoke(reqChannel, request),
+    ack: (request: AckRequest) => {
+      if (typeof request !== 'object' || request === null) return
+      try {
+        ipcRenderer.send(ackCh, request)
+      } catch {
+        // Acknowledgements are best-effort flow-control signals.
+      }
+    },
     action: (request: ActionRequest) => {
       if (typeof request !== 'object' || request === null) {
         throw new MirelError('INVALID_MESSAGE', 'Action request must be an object.')

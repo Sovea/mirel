@@ -25,6 +25,7 @@ import {
   normalizeVersion,
 } from '../internal/types'
 import { type ActionSource, currentAction, runWithActionContext } from './action-context'
+import { type CommitBatchingStrategy, type ResolvedBatchingPolicy, resolveBatchingPolicy } from './batching'
 import { notifyDefaultStoreCreated, notifyDefaultStoreDisposed } from './default-registry'
 import { throwIfAborted } from './requests'
 import { ScalarDraftGuard } from './scalar-draft'
@@ -87,6 +88,11 @@ export interface CreateStoreOptions<State extends object, Actions extends Action
   /** Optional schema version checked across Main/Renderer boundaries. Defaults to `1`. */
   readonly version?: number
   /**
+   * Optional per-store outbound commit batching override.
+   * Overrides the runtime's default `batching` policy unless `runtime.register(store, { batching })` specifies one.
+   */
+  readonly batching?: CommitBatchingStrategy
+  /**
    * Automatically registers this store with the default Main runtime (lazy in Electron Main).
    * Set to `false` when managing registration manually via `createRuntime()`. Defaults to `true`.
    */
@@ -100,6 +106,7 @@ type CommitListener = (commit: Commit) => void
 
 interface StoreInternal {
   readonly hostEpoch: string
+  readonly batching?: ResolvedBatchingPolicy
   readonly commitListeners: Set<CommitListener>
   readonly invokeValidated: (
     actionName: string,
@@ -148,6 +155,7 @@ export class MainStore<
       throw new MirelError('INVALID_CONTRACT', 'createStore() requires an options object with `state`.')
     }
     const version = normalizeVersion(options.version)
+    const batching = options.batching !== undefined ? resolveBatchingPolicy(options.batching) : undefined
     const clonedInitial = cloneSyncTree(options.state, `${name}.state`)
     if (!isPlainObject(clonedInitial)) {
       throw new MirelError('INVALID_CONTRACT', 'state must be a plain object.')
@@ -167,6 +175,7 @@ export class MainStore<
 
     storeInternals.set(this, {
       hostEpoch: createId(),
+      ...(batching ? { batching } : {}),
       commitListeners: new Set(),
       invokeValidated: (actionName, args, invokeOptions) =>
         this.#invokeInternal(
@@ -450,6 +459,10 @@ export function isMainStore(value: unknown): value is MainStore {
 
 export function getHostEpoch(store: MainStore): string {
   return getInternal(store).hostEpoch
+}
+
+export function getStoreBatching(store: MainStore): ResolvedBatchingPolicy | undefined {
+  return getInternal(store).batching
 }
 
 export function subscribeHostCommits(store: MainStore, listener: CommitListener): () => void {
