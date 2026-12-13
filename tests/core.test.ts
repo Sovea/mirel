@@ -265,6 +265,33 @@ describe('store naming & partial fast-path compilation', () => {
     })
     expect(applyWireChanges(base, changes)).toEqual(nextState)
   })
+
+  test('partial and draft updates compact only exact growing prefixes of at least 32 UTF-16 code units', () => {
+    const prefix = '🎉'.repeat(16)
+    const long = 'a'.repeat(64 * 1024)
+    const cases = [
+      ['a'.repeat(31), 'a'.repeat(32), undefined],
+      [prefix, `${prefix}追加`, '追加'],
+      [long, `${long}🎉`, '🎉'],
+      [long, `b${long}`, undefined],
+      [long, `${long.slice(0, -1)}bc`, undefined],
+      [long, long.slice(0, -1), undefined],
+      [prefix, '🎊'.repeat(16), undefined],
+    ] as const
+    for (const [previous, value, suffix] of cases) {
+      const base = { text: previous }
+      const next = { text: value }
+      const partial = compilePartialWireChanges(base, next)!
+      const draft = compileWireChanges(base, next, [{ op: 'replace', path: ['text'], value }])
+      const expected =
+        suffix === undefined
+          ? { kind: 'prop', op: 'set', path: ['text'], value }
+          : { kind: 'string', op: 'append', path: ['text'], value: suffix }
+      expect(partial.changes).toEqual([expected])
+      expect(draft.changes).toEqual(partial.changes)
+      expect(applyWireChanges(base, partial.changes)).toEqual(next)
+    }
+  })
 })
 
 describe('semantic WireChange compilation & application', () => {

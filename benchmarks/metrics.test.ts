@@ -4,6 +4,48 @@ import type { MainMessage } from '../src/internal/protocol'
 import { createStore } from '../src/main/store'
 import { createTestRuntime } from '../src/testing'
 
+test('two windows receive only the combined suffix of 32 partial writes to a long string', async () => {
+  const prefix = 'x'.repeat(64 * 1024)
+  const chunks = Array.from({ length: 32 }, (_, i) => `part-${i}\n`)
+  const host = createStore('stream', { autoRegister: false, state: { text: prefix } })
+  const env = createTestRuntime({ stores: [host] })
+  const windows = [env.createWindow(), env.createWindow()]
+  const clients = windows.map((win) => win.createStore<typeof host>('stream'))
+  try {
+    for (const client of clients) client.subscribe(() => {})
+    await Promise.all(clients.map((client) => client.ready()))
+    const deliveries = windows.map((win) => {
+      const messages: MainMessage[] = []
+      win.transport.listen((message) => messages.push(message as MainMessage))
+      return messages
+    })
+    for (const chunk of chunks) host.set({ text: host.getState().text + chunk })
+    await Promise.resolve()
+    const suffix = chunks.join('')
+    for (const [i, client] of clients.entries()) {
+      expect(deliveries[i]).toMatchObject([
+        {
+          type: 'COMMITS',
+          commits: [
+            {
+              baseRevision: 0,
+              revision: 32,
+              changes: [{ kind: 'string', op: 'append', path: ['text'], value: suffix }],
+            },
+          ],
+        },
+      ])
+      expect(serialize(deliveries[i][0]).byteLength).toBeLessThan(prefix.length / 16)
+      expect(client.getState()?.text).toBe(prefix + suffix)
+      expect(client.getStatus().revision).toBe(32)
+    }
+  } finally {
+    for (const client of clients) client.dispose()
+    env.dispose()
+    host.dispose()
+  }
+})
+
 test('records steady commit and unshift-splice payload estimates for the window matrix', async () => {
   const rows: {
     records: number

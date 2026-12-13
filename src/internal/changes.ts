@@ -415,20 +415,9 @@ export function compilePartialWireChanges<State extends object>(
       nextRecord = { ...prevRecord }
     }
 
-    if (
-      hadKey &&
-      typeof prevValue === 'string' &&
-      typeof nextValue === 'string' &&
-      prevValue.length >= STRING_APPEND_MIN_PREFIX &&
-      nextValue.length > prevValue.length &&
-      nextValue.startsWith(prevValue)
-    ) {
-      changes.push({
-        kind: 'string',
-        op: 'append',
-        path: [key],
-        value: nextValue.slice(prevValue.length),
-      })
+    const suffix = hadKey && typeof nextValue === 'string' ? appendedSuffix(prevValue, nextValue) : undefined
+    if (suffix !== undefined) {
+      changes.push({ kind: 'string', op: 'append', path: [key], value: suffix })
       nextRecord[key] = nextValue
       continue
     }
@@ -942,12 +931,7 @@ function clearStrictDescendants(root: DeadPathNode, path: readonly WirePathSegme
   node.nextWrite = undefined
 }
 
-function tryCompactStringAppend(
-  previousState: object,
-  path: readonly WirePathSegment[],
-  nextValue: string,
-): WireChange | undefined {
-  const prevValue = resolveContainer(previousState, path)
+function appendedSuffix(prevValue: unknown, nextValue: string): string | undefined {
   if (
     typeof prevValue !== 'string' ||
     prevValue.length < STRING_APPEND_MIN_PREFIX ||
@@ -955,14 +939,19 @@ function tryCompactStringAppend(
   ) {
     return undefined
   }
-  // Slice equality leverages V8 ConsString/SlicedString fast paths instead of flattening via startsWith().
+  // Slice equality keeps the exact prefix check fast for long, growing strings on V8.
   if (nextValue.slice(0, prevValue.length) !== prevValue) return undefined
-  return {
-    kind: 'string',
-    op: 'append',
-    path: [...path],
-    value: nextValue.slice(prevValue.length),
-  }
+  return nextValue.slice(prevValue.length)
+}
+
+function tryCompactStringAppend(
+  previousState: object,
+  path: readonly WirePathSegment[],
+  nextValue: string,
+): WireChange | undefined {
+  const suffix = appendedSuffix(resolveContainer(previousState, path), nextValue)
+  if (suffix === undefined) return undefined
+  return { kind: 'string', op: 'append', path: [...path], value: suffix }
 }
 
 /**
