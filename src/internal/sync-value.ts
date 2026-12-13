@@ -143,6 +143,62 @@ export interface SyncValueValidationOptions {
 const EMPTY_KEY_SET = new Set<PropertyKey>()
 const REGEXP_ALLOWED_KEYS = new Set<PropertyKey>(['lastIndex'])
 
+const FAST_FAIL = Symbol('mirel.fast-fail')
+
+function isDangerousKey(key: string): boolean {
+  return key === '__proto__' || key === 'prototype' || key === 'constructor'
+}
+
+function stackHas(stack: readonly object[], target: object): boolean {
+  for (let index = 0; index < stack.length; index += 1) {
+    if (stack[index] === target) return true
+  }
+  return false
+}
+
+function readDataFieldFast(object: object, key: PropertyKey): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(object, key)
+  if (!descriptor || !('value' in descriptor) || !descriptor.enumerable) {
+    throw FAST_FAIL
+  }
+  return descriptor.value
+}
+
+function assertAtomicOwnPropertiesMaybe(
+  object: object,
+  path: (string | number)[] | undefined,
+  allowedKeys = EMPTY_KEY_SET,
+): void {
+  const keys = Reflect.ownKeys(object)
+  for (let index = 0; index < keys.length; index += 1) {
+    const key = keys[index]!
+    if (!allowedKeys.has(key)) {
+      if (path) fail([...path, String(key)], 'custom properties on atomic values are not supported')
+      throw FAST_FAIL
+    }
+  }
+}
+
+function assertArrayBufferViewMaybe(object: ArrayBufferView, path: (string | number)[] | undefined): void {
+  if (path) {
+    assertArrayBufferView(object, path)
+    return
+  }
+  if (isSharedArrayBuffer(object.buffer)) throw FAST_FAIL
+  if (isNodeBuffer(object)) {
+    if (Object.getOwnPropertySymbols(object).length > 0) throw FAST_FAIL
+    return
+  }
+  if (object instanceof DataView) {
+    if (Object.getPrototypeOf(object) !== DataView.prototype) throw FAST_FAIL
+    assertAtomicOwnPropertiesMaybe(object, undefined)
+    return
+  }
+  const Ctor = typedArrayConstructors.get(object.constructor.name)
+  if (!Ctor || Object.getPrototypeOf(object) !== Ctor.prototype) throw FAST_FAIL
+  if (Object.getOwnPropertySymbols(object).length > 0) throw FAST_FAIL
+}
+
 /**
  * Validates that a value conforms to the SyncValue model without cloning it.
  * Rejects cycles, unsupported types, sparse arrays, accessors, and unsafe keys.
@@ -151,115 +207,180 @@ export function assertSyncValue(
   value: unknown,
   options: SyncValueValidationOptions = {},
 ): asserts value is SyncValue {
-  const ancestors = new Set<object>()
-  const path: (string | number)[] = [options.label ?? 'value']
+  if (isSyncPrimitive(value)) return
   const maxDepth = options.maxDepth ?? 1_000
+  try {
+    validateSyncTree(value, maxDepth, undefined)
+  } catch (error) {
+    if (error === FAST_FAIL) {
+      validateSyncTree(value, maxDepth, [options.label ?? 'value'])
+      return
+    }
+    throw error
+  }
+}
+
+function validateSyncTree(value: unknown, maxDepth: number, path: (string | number)[] | undefined): void {
+  const stack: object[] = []
+  let ancestorSet: Set<object> | undefined
 
   visit(value, 0)
 
+  function reject(reason: string): never {
+    if (path) fail(path, reason)
+    throw FAST_FAIL
+  }
+
+  function enter(object: object): void {
+    if (ancestorSet !== undefined) {
+      if (ancestorSet.has(object)) reject('contains a circular reference')
+      ancestorSet.add(object)
+      return
+    }
+    if (stackHas(stack, object)) reject('contains a circular reference')
+    stack.push(object)
+    if (stack.length > 16) ancestorSet = new Set(stack)
+  }
+
+  function leave(object: object): void {
+    if (ancestorSet !== undefined) ancestorSet.delete(object)
+    else stack.pop()
+  }
+
   function visit(current: unknown, depth: number): void {
     if (isSyncPrimitive(current)) return
-    if (typeof current !== 'object' || current === null) {
-      fail(path, `unsupported ${typeof current}`)
-    }
-    if (depth > maxDepth) fail(path, `exceeds maximum depth ${maxDepth}`)
+    if (typeof current !== 'object' || current === null) reject(`unsupported ${typeof current}`)
+    if (depth > maxDepth) reject(`exceeds maximum depth ${maxDepth}`)
 
     const object = current as object
-    if (ancestors.has(object)) fail(path, 'contains a circular reference')
+    if (Array.isArray(object)) {
+      enter(object)
+      const length = object.length
+      const ownKeys = Reflect.ownKeys(object)
+      if (isDensePlainArrayKeys(ownKeys, length)) {
+        for (let index = 0; index < length; index += 1) {
+          if (path) {
+            path.push(index)
+            const item = readDataField(object, index, path)
+            if (!isSyncPrimitive(item)) visit(item, depth + 1)
+            path.pop()
+          } else {
+            const item = readDataFieldFast(object, index)
+            if (!isSyncPrimitive(item)) visit(item, depth + 1)
+          }
+        }
+        leave(object)
+        return
+      }
+      if (!path) throw FAST_FAIL
+      assertArrayOwnKeys(object, path, ownKeys)
+      for (let index = 0; index < length; index += 1) {
+        if (!(index in object)) {
+          path.push(index)
+          fail(path, 'array holes are not supported')
+        }
+        path.push(index)
+        visit(object[index], depth + 1)
+        path.pop()
+      }
+      leave(object)
+      return
+    }
 
-    if (isSharedArrayBuffer(object)) fail(path, 'SharedArrayBuffer is not supported')
-    if (object instanceof WeakMap || object instanceof WeakSet)
-      fail(path, 'weak collections are not supported')
-    if (object instanceof Promise) fail(path, 'Promise is not supported')
+    const proto = Object.getPrototypeOf(object)
+    if ((proto === Object.prototype || proto === null) && !ArrayBuffer.isView(object)) {
+      enter(object)
+      const ownKeys = Reflect.ownKeys(object)
+      for (let index = 0; index < ownKeys.length; index += 1) {
+        const key = ownKeys[index]!
+        if (typeof key !== 'string') {
+          if (path) {
+            path.push(String(key))
+            fail(path, 'symbol keys are not supported')
+          }
+          throw FAST_FAIL
+        }
+        if (path) {
+          path.push(key)
+          assertSafePathSegment(key, path)
+          const field = readDataField(object, key, path)
+          if (!isSyncPrimitive(field)) visit(field, depth + 1)
+          path.pop()
+        } else {
+          if (isDangerousKey(key)) throw FAST_FAIL
+          const field = readDataFieldFast(object, key)
+          if (!isSyncPrimitive(field)) visit(field, depth + 1)
+        }
+      }
+      leave(object)
+      return
+    }
 
     if (object instanceof Date) {
-      if (!Number.isFinite(object.getTime())) fail(path, 'Date must be valid')
-      assertAtomicOwnProperties(object, path)
+      if (!Number.isFinite(object.getTime())) reject('Date must be valid')
+      assertAtomicOwnPropertiesMaybe(object, path)
       return
     }
     if (object instanceof RegExp) {
-      if (object.lastIndex !== 0) fail(path, 'RegExp.lastIndex must be 0')
-      assertAtomicOwnProperties(object, path, REGEXP_ALLOWED_KEYS)
+      if (object.lastIndex !== 0) reject('RegExp.lastIndex must be 0')
+      assertAtomicOwnPropertiesMaybe(object, path, REGEXP_ALLOWED_KEYS)
       return
     }
     if (object instanceof ArrayBuffer) {
-      assertAtomicOwnProperties(object, path)
+      assertAtomicOwnPropertiesMaybe(object, path)
       return
     }
     if (ArrayBuffer.isView(object)) {
-      assertArrayBufferView(object, path)
+      assertArrayBufferViewMaybe(object, path)
       return
     }
-
-    ancestors.add(object)
-    try {
-      if (object instanceof Map) {
-        assertAtomicOwnProperties(object, path)
-        let index = 0
-        for (const [key, mapValue] of object) {
-          if (!isSyncPrimitive(key)) {
+    if (object instanceof Map) {
+      enter(object)
+      assertAtomicOwnPropertiesMaybe(object, path)
+      let index = 0
+      for (const [key, mapValue] of object) {
+        if (!isSyncPrimitive(key)) {
+          if (path) {
             path.push(`map-key:${index}`)
             fail(path, 'Map keys must be primitive')
           }
-          path.push(`map:${String(key)}`)
-          visit(mapValue, depth + 1)
-          path.pop()
-          index += 1
+          throw FAST_FAIL
         }
-        return
+        if (!isSyncPrimitive(mapValue)) {
+          if (path) {
+            path.push(`map:${String(key)}`)
+            visit(mapValue, depth + 1)
+            path.pop()
+          } else {
+            visit(mapValue, depth + 1)
+          }
+        }
+        index += 1
       }
-      if (object instanceof Set) {
-        assertAtomicOwnProperties(object, path)
-        let index = 0
-        for (const member of object) {
-          if (!isSyncPrimitive(member)) {
+      leave(object)
+      return
+    }
+    if (object instanceof Set) {
+      enter(object)
+      assertAtomicOwnPropertiesMaybe(object, path)
+      let index = 0
+      for (const member of object) {
+        if (!isSyncPrimitive(member)) {
+          if (path) {
             path.push(`set:${index}`)
             fail(path, 'Set members must be primitive')
           }
-          index += 1
+          throw FAST_FAIL
         }
-        return
+        index += 1
       }
-      if (Array.isArray(object)) {
-        const ownKeys = Reflect.ownKeys(object)
-        if (isDensePlainArrayKeys(ownKeys, object.length)) {
-          for (let index = 0; index < object.length; index += 1) {
-            path.push(index)
-            visit(readDataField(object, index, path), depth + 1)
-            path.pop()
-          }
-          return
-        }
-        assertArrayOwnKeys(object, path, ownKeys)
-        for (let index = 0; index < object.length; index += 1) {
-          if (!(index in object)) {
-            path.push(index)
-            fail(path, 'array holes are not supported')
-          }
-          path.push(index)
-          visit(object[index], depth + 1)
-          path.pop()
-        }
-        return
-      }
-
-      const proto = Object.getPrototypeOf(object)
-      if (proto !== Object.prototype && proto !== null) {
-        fail(path, 'class instances and non-standard prototypes are not supported')
-      }
-      for (const key of Reflect.ownKeys(object)) {
-        if (typeof key !== 'string') {
-          path.push(String(key))
-          fail(path, 'symbol keys are not supported')
-        }
-        path.push(key)
-        assertSafePathSegment(key, path)
-        visit(readDataField(object, key, path), depth + 1)
-        path.pop()
-      }
-    } finally {
-      ancestors.delete(object)
+      leave(object)
+      return
     }
+    if (isSharedArrayBuffer(object)) reject('SharedArrayBuffer is not supported')
+    if (object instanceof WeakMap || object instanceof WeakSet) reject('weak collections are not supported')
+    if (object instanceof Promise) reject('Promise is not supported')
+    reject('class instances and non-standard prototypes are not supported')
   }
 }
 
@@ -272,44 +393,132 @@ export function assertSyncValue(
 export function cloneSyncTree<T>(value: T, options: SyncValueValidationOptions | string = {}): T {
   if (isSyncPrimitive(value)) return value
   const resolved = typeof options === 'string' ? { label: options } : options
-  const ancestors = new Set<object>()
-  const path: (string | number)[] = [resolved.label ?? 'value']
   const maxDepth = resolved.maxDepth ?? 1_000
+  try {
+    return cloneSyncValue(value, maxDepth, undefined) as T
+  } catch (error) {
+    if (error === FAST_FAIL) {
+      return cloneSyncValue(value, maxDepth, [resolved.label ?? 'value']) as T
+    }
+    throw error
+  }
+}
 
-  return clone(value, 0) as T
+function cloneSyncValue(value: unknown, maxDepth: number, path: (string | number)[] | undefined): unknown {
+  const stack: object[] = []
+  let ancestorSet: Set<object> | undefined
+
+  return clone(value, 0)
+
+  function reject(reason: string): never {
+    if (path) fail(path, reason)
+    throw FAST_FAIL
+  }
+
+  function enter(object: object): void {
+    if (ancestorSet !== undefined) {
+      if (ancestorSet.has(object)) reject('contains a circular reference')
+      ancestorSet.add(object)
+      return
+    }
+    if (stackHas(stack, object)) reject('contains a circular reference')
+    stack.push(object)
+    if (stack.length > 16) ancestorSet = new Set(stack)
+  }
+
+  function leave(object: object): void {
+    if (ancestorSet !== undefined) ancestorSet.delete(object)
+    else stack.pop()
+  }
 
   function clone(current: unknown, depth: number): unknown {
     if (isSyncPrimitive(current)) return current
-    if (typeof current !== 'object' || current === null) {
-      fail(path, `unsupported ${typeof current}`)
-    }
-    if (depth > maxDepth) fail(path, `exceeds maximum depth ${maxDepth}`)
+    if (typeof current !== 'object' || current === null) reject(`unsupported ${typeof current}`)
+    if (depth > maxDepth) reject(`exceeds maximum depth ${maxDepth}`)
 
     const object = current as object
-    if (ancestors.has(object)) fail(path, 'contains a circular reference')
+    if (Array.isArray(object)) {
+      enter(object)
+      const length = object.length
+      const ownKeys = Reflect.ownKeys(object)
+      const copy = new Array<unknown>(length)
+      if (isDensePlainArrayKeys(ownKeys, length)) {
+        for (let index = 0; index < length; index += 1) {
+          if (path) {
+            path.push(index)
+            const item = readDataField(object, index, path)
+            copy[index] = isSyncPrimitive(item) ? item : clone(item, depth + 1)
+            path.pop()
+          } else {
+            const item = readDataFieldFast(object, index)
+            copy[index] = isSyncPrimitive(item) ? item : clone(item, depth + 1)
+          }
+        }
+        leave(object)
+        return copy
+      }
+      if (!path) throw FAST_FAIL
+      assertArrayOwnKeys(object, path, ownKeys)
+      for (let index = 0; index < length; index += 1) {
+        if (!(index in object)) {
+          path.push(index)
+          fail(path, 'array holes are not supported')
+        }
+        path.push(index)
+        copy[index] = clone(object[index], depth + 1)
+        path.pop()
+      }
+      leave(object)
+      return copy
+    }
 
-    if (isSharedArrayBuffer(object)) fail(path, 'SharedArrayBuffer is not supported')
-    if (object instanceof WeakMap || object instanceof WeakSet)
-      fail(path, 'weak collections are not supported')
-    if (object instanceof Promise) fail(path, 'Promise is not supported')
+    const proto = Object.getPrototypeOf(object)
+    if ((proto === Object.prototype || proto === null) && !ArrayBuffer.isView(object)) {
+      enter(object)
+      const ownKeys = Reflect.ownKeys(object)
+      const copy: Record<string, unknown> = {}
+      for (let index = 0; index < ownKeys.length; index += 1) {
+        const key = ownKeys[index]!
+        if (typeof key !== 'string') {
+          if (path) {
+            path.push(String(key))
+            fail(path, 'symbol keys are not supported')
+          }
+          throw FAST_FAIL
+        }
+        if (path) {
+          path.push(key)
+          assertSafePathSegment(key, path)
+          const field = readDataField(object, key, path)
+          copy[key] = isSyncPrimitive(field) ? field : clone(field, depth + 1)
+          path.pop()
+        } else {
+          if (isDangerousKey(key)) throw FAST_FAIL
+          const field = readDataFieldFast(object, key)
+          copy[key] = isSyncPrimitive(field) ? field : clone(field, depth + 1)
+        }
+      }
+      leave(object)
+      return copy
+    }
 
     if (object instanceof Date) {
       const time = object.getTime()
-      if (!Number.isFinite(time)) fail(path, 'Date must be valid')
-      assertAtomicOwnProperties(object, path)
+      if (!Number.isFinite(time)) reject('Date must be valid')
+      assertAtomicOwnPropertiesMaybe(object, path)
       return new Date(time)
     }
     if (object instanceof RegExp) {
-      if (object.lastIndex !== 0) fail(path, 'RegExp.lastIndex must be 0')
-      assertAtomicOwnProperties(object, path, REGEXP_ALLOWED_KEYS)
+      if (object.lastIndex !== 0) reject('RegExp.lastIndex must be 0')
+      assertAtomicOwnPropertiesMaybe(object, path, REGEXP_ALLOWED_KEYS)
       return new RegExp(object.source, object.flags)
     }
     if (object instanceof ArrayBuffer) {
-      assertAtomicOwnProperties(object, path)
+      assertAtomicOwnPropertiesMaybe(object, path)
       return object.slice(0)
     }
     if (ArrayBuffer.isView(object)) {
-      assertArrayBufferView(object, path)
+      assertArrayBufferViewMaybe(object, path)
       const sliced = (object.buffer as ArrayBuffer).slice(
         object.byteOffset,
         object.byteOffset + object.byteLength,
@@ -317,85 +526,59 @@ export function cloneSyncTree<T>(value: T, options: SyncValueValidationOptions |
       if (object instanceof DataView) return new DataView(sliced)
       if (isNodeBuffer(object)) return new Uint8Array(sliced)
       const Ctor = typedArrayConstructors.get(object.constructor.name)
-      if (!Ctor) fail(path, `unsupported ArrayBuffer view ${object.constructor.name}`)
+      if (!Ctor) reject(`unsupported ArrayBuffer view ${object.constructor.name}`)
       return new Ctor(sliced)
     }
-
-    ancestors.add(object)
-    try {
-      if (object instanceof Map) {
-        assertAtomicOwnProperties(object, path)
-        const copy = new Map<SyncPrimitive, unknown>()
-        let index = 0
-        for (const [key, mapValue] of object) {
-          if (!isSyncPrimitive(key)) {
+    if (object instanceof Map) {
+      enter(object)
+      assertAtomicOwnPropertiesMaybe(object, path)
+      const copy = new Map<SyncPrimitive, unknown>()
+      let index = 0
+      for (const [key, mapValue] of object) {
+        if (!isSyncPrimitive(key)) {
+          if (path) {
             path.push(`map-key:${index}`)
             fail(path, 'Map keys must be primitive')
           }
+          throw FAST_FAIL
+        }
+        if (isSyncPrimitive(mapValue)) {
+          copy.set(key, mapValue)
+        } else if (path) {
           path.push(`map:${String(key)}`)
           copy.set(key, clone(mapValue, depth + 1))
           path.pop()
-          index += 1
+        } else {
+          copy.set(key, clone(mapValue, depth + 1))
         }
-        return copy
+        index += 1
       }
-      if (object instanceof Set) {
-        assertAtomicOwnProperties(object, path)
-        const copy = new Set<SyncPrimitive>()
-        let index = 0
-        for (const member of object) {
-          if (!isSyncPrimitive(member)) {
+      leave(object)
+      return copy
+    }
+    if (object instanceof Set) {
+      enter(object)
+      assertAtomicOwnPropertiesMaybe(object, path)
+      const copy = new Set<SyncPrimitive>()
+      let index = 0
+      for (const member of object) {
+        if (!isSyncPrimitive(member)) {
+          if (path) {
             path.push(`set:${index}`)
             fail(path, 'Set members must be primitive')
           }
-          copy.add(member)
-          index += 1
+          throw FAST_FAIL
         }
-        return copy
+        copy.add(member)
+        index += 1
       }
-      if (Array.isArray(object)) {
-        const ownKeys = Reflect.ownKeys(object)
-        const copy = new Array<unknown>(object.length)
-        if (isDensePlainArrayKeys(ownKeys, object.length)) {
-          for (let index = 0; index < object.length; index += 1) {
-            path.push(index)
-            copy[index] = clone(readDataField(object, index, path), depth + 1)
-            path.pop()
-          }
-          return copy
-        }
-        assertArrayOwnKeys(object, path, ownKeys)
-        for (let index = 0; index < object.length; index += 1) {
-          if (!(index in object)) {
-            path.push(index)
-            fail(path, 'array holes are not supported')
-          }
-          path.push(index)
-          copy[index] = clone(object[index], depth + 1)
-          path.pop()
-        }
-        return copy
-      }
-
-      const proto = Object.getPrototypeOf(object)
-      if (proto !== Object.prototype && proto !== null) {
-        fail(path, 'class instances and non-standard prototypes are not supported')
-      }
-      const copy: Record<string, unknown> = {}
-      for (const key of Reflect.ownKeys(object)) {
-        if (typeof key !== 'string') {
-          path.push(String(key))
-          fail(path, 'symbol keys are not supported')
-        }
-        path.push(key)
-        assertSafePathSegment(key, path)
-        copy[key] = clone(readDataField(object, key, path), depth + 1)
-        path.pop()
-      }
+      leave(object)
       return copy
-    } finally {
-      ancestors.delete(object)
     }
+    if (isSharedArrayBuffer(object)) reject('SharedArrayBuffer is not supported')
+    if (object instanceof WeakMap || object instanceof WeakSet) reject('weak collections are not supported')
+    if (object instanceof Promise) reject('Promise is not supported')
+    reject('class instances and non-standard prototypes are not supported')
   }
 }
 
@@ -470,16 +653,25 @@ function isNodeBuffer(value: ArrayBufferView): boolean {
 }
 
 export function assertArrayShape(object: readonly unknown[], label: string): void {
-  const path: (string | number)[] = [label]
   const ownKeys = Reflect.ownKeys(object)
   if (isDensePlainArrayKeys(ownKeys, object.length)) {
-    for (let index = 0; index < object.length; index += 1) {
-      path.push(index)
-      readDataField(object, index, path)
-      path.pop()
+    try {
+      for (let index = 0; index < object.length; index += 1) {
+        readDataFieldFast(object, index)
+      }
+      return
+    } catch (error) {
+      if (error !== FAST_FAIL) throw error
+      const path: (string | number)[] = [label]
+      for (let index = 0; index < object.length; index += 1) {
+        path.push(index)
+        readDataField(object, index, path)
+        path.pop()
+      }
+      return
     }
-    return
   }
+  const path: (string | number)[] = [label]
   assertArrayOwnKeys(object, path, ownKeys)
   for (let index = 0; index < object.length; index += 1) {
     if (!(index in object)) {
