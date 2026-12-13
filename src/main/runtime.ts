@@ -70,7 +70,22 @@ export interface IpcMainLike {
 /**
  * Commit batching strategy for outbound IPC `COMMITS` payloads.
  */
-export type CommitBatchingStrategy = 'microtask' | { readonly intervalMs: number }
+export type CommitBatchingStrategy =
+  | 'microtask'
+  | {
+      readonly intervalMs: number
+      /**
+       * When `true`, the first commit after an idle interval flushes on the next microtask
+       * and subsequent commits within `intervalMs` are coalesced into one timed flush.
+       * Defaults to `false`.
+       */
+      readonly leading?: boolean
+      /**
+       * Optional upper bound on queued logical commits before flushing early.
+       * Must be a positive safe integer when provided.
+       */
+      readonly maxBatchSize?: number
+    }
 
 /**
  * Options for {@link createRuntime} and {@link configureMain}.
@@ -120,6 +135,7 @@ interface StoreEntry {
   activeActionCount: number
   flushScheduled: boolean
   flushGeneration: number
+  cooldownUntil: number
   flushTimer?: ReturnType<typeof setTimeout>
 }
 
@@ -273,6 +289,8 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
     )
   }
   let batchIntervalMs: number | undefined
+  let batchLeading = false
+  let batchMaxSize: number | undefined
   if (options.batching !== undefined && options.batching !== 'microtask') {
     batchIntervalMs = options.batching?.intervalMs
     if (!isBatchInterval(batchIntervalMs)) {
@@ -281,6 +299,17 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
         `batching.intervalMs must be between 0 and ${MAX_BATCH_INTERVAL_MS}.`,
       )
     }
+    if (options.batching.leading !== undefined && typeof options.batching.leading !== 'boolean') {
+      throw new MirelError('INVALID_CONTRACT', 'batching.leading must be a boolean.')
+    }
+    batchLeading = options.batching.leading ?? false
+    if (
+      options.batching.maxBatchSize !== undefined &&
+      (!Number.isSafeInteger(options.batching.maxBatchSize) || options.batching.maxBatchSize < 1)
+    ) {
+      throw new MirelError('INVALID_CONTRACT', 'batching.maxBatchSize must be a positive safe integer.')
+    }
+    batchMaxSize = options.batching.maxBatchSize
   }
 
   const stores = new Map<string, StoreEntry>()
@@ -354,6 +383,7 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
       activeActionCount: 0,
       flushScheduled: false,
       flushGeneration: 0,
+      cooldownUntil: 0,
     }
     entry.disposeCommits = subscribeHostCommits(store, (commit) => enqueueCommit(entry, commit))
     stores.set(store.name, entry)
@@ -718,90 +748,116 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
     if (entry.subscribers.size === 0) return
     let hasActive = false
     let hasSteady = false
+    let hasInitializing = false
     for (const subscriber of entry.subscribers) {
       if (!subscriber.active) continue
       hasActive = true
-      if (!subscriber.initializing) {
-        hasSteady = true
-        break
-      }
+      if (subscriber.initializing) hasInitializing = true
+      else hasSteady = true
+      if (hasSteady && hasInitializing) break
     }
     if (!hasActive) return
     entry.queuedCommits.push(commit)
-    if (hasSteady) scheduleStoreFlush(entry)
+    if (!hasSteady) return
+    if (batchMaxSize !== undefined && !hasInitializing && entry.queuedCommits.length >= batchMaxSize) {
+      flushStore(entry)
+      return
+    }
+    scheduleStoreFlush(entry)
+  }
+
+  function flushStore(entry: StoreEntry): void {
+    entry.flushGeneration += 1
+    entry.flushScheduled = false
+    if (entry.flushTimer !== undefined) {
+      clearTimeout(entry.flushTimer)
+      entry.flushTimer = undefined
+    }
+    if (disposed || entry.queuedCommits.length === 0 || entry.subscribers.size === 0) {
+      entry.queuedCommits.length = 0
+      return
+    }
+    if (batchLeading && batchIntervalMs !== undefined) {
+      entry.cooldownUntil = Date.now() + batchIntervalMs
+    }
+    const started = diagnostics ? performance.now() : 0
+    let messages = 0
+    let changes = 0
+    const rawCommits = entry.queuedCommits.splice(0)
+    const firstBaseRevision = rawCommits[0]!.baseRevision
+    const lastRevision = rawCommits[rawCommits.length - 1]!.revision
+    const contractVersion = entry.store.version
+    const storeName = entry.store.name
+    const hostEpoch = getHostEpoch(entry.store)
+    let squashedAll: readonly Commit[] | undefined
+
+    for (const subscriber of [...entry.subscribers]) {
+      if (!subscriber.active || subscriber.initializing) continue
+      if (lastRevision <= subscriber.snapshotRevision) continue
+
+      let payloadCommits: readonly Commit[]
+      if (subscriber.snapshotRevision <= firstBaseRevision) {
+        squashedAll ??= squashCommitBatch(rawCommits)
+        payloadCommits = squashedAll
+      } else {
+        const startIndex = rawCommits.findIndex((commit) => commit.revision > subscriber.snapshotRevision)
+        if (startIndex === -1) continue
+        payloadCommits = squashCommitBatch(rawCommits.slice(startIndex))
+      }
+
+      const sent = send(subscriber, {
+        type: 'COMMITS',
+        protocolVersion: PROTOCOL_VERSION,
+        contractVersion,
+        store: storeName,
+        hostEpoch,
+        streamId: subscriber.streamId,
+        commits: payloadCommits,
+      })
+      if (diagnostics && sent) {
+        messages++
+        for (const commit of payloadCommits) changes += commit.changes.length
+      }
+    }
+    diagnostics?.({
+      type: 'commit:flush',
+      revision: lastRevision,
+      commits: rawCommits.length,
+      messages,
+      changes,
+      durationMs: performance.now() - started,
+    })
   }
 
   function scheduleStoreFlush(entry: StoreEntry): void {
     if (entry.flushScheduled || entry.subscribers.size === 0 || disposed) return
     entry.flushScheduled = true
     const generation = entry.flushGeneration
-    const flush = () => {
+    const run = () => {
       if (disposed || entry.flushGeneration !== generation) return
-      entry.flushScheduled = false
-      entry.flushTimer = undefined
-      if (entry.queuedCommits.length === 0 || entry.subscribers.size === 0) {
-        entry.queuedCommits.length = 0
-        return
-      }
-      const started = diagnostics ? performance.now() : 0
-      let messages = 0
-      let changes = 0
-      const rawCommits = entry.queuedCommits.splice(0)
-      const firstBaseRevision = rawCommits[0]!.baseRevision
-      const lastRevision = rawCommits[rawCommits.length - 1]!.revision
-      const contractVersion = entry.store.version
-      const storeName = entry.store.name
-      const hostEpoch = getHostEpoch(entry.store)
-      let squashedAll: readonly Commit[] | undefined
-
-      for (const subscriber of [...entry.subscribers]) {
-        if (!subscriber.active || subscriber.initializing) continue
-        if (lastRevision <= subscriber.snapshotRevision) continue
-
-        let payloadCommits: readonly Commit[]
-        if (subscriber.snapshotRevision <= firstBaseRevision) {
-          squashedAll ??= squashCommitBatch(rawCommits)
-          payloadCommits = squashedAll
-        } else {
-          const startIndex = rawCommits.findIndex((commit) => commit.revision > subscriber.snapshotRevision)
-          if (startIndex === -1) continue
-          payloadCommits = squashCommitBatch(rawCommits.slice(startIndex))
-        }
-
-        const sent = send(subscriber, {
-          type: 'COMMITS',
-          protocolVersion: PROTOCOL_VERSION,
-          contractVersion,
-          store: storeName,
-          hostEpoch,
-          streamId: subscriber.streamId,
-          commits: payloadCommits,
-        })
-        if (diagnostics && sent) {
-          messages++
-          for (const commit of payloadCommits) changes += commit.changes.length
-        }
-      }
-      diagnostics?.({
-        type: 'commit:flush',
-        revision: lastRevision,
-        commits: rawCommits.length,
-        messages,
-        changes,
-        durationMs: performance.now() - started,
-      })
+      flushStore(entry)
     }
 
     if (batchIntervalMs !== undefined) {
-      entry.flushTimer = setTimeout(flush, batchIntervalMs)
+      if (batchLeading) {
+        const remaining = entry.cooldownUntil - Date.now()
+        if (remaining <= 0) {
+          queueMicrotask(run)
+          return
+        }
+        entry.flushTimer = setTimeout(run, remaining)
+        return
+      }
+      entry.flushTimer = setTimeout(run, batchIntervalMs)
     } else {
-      queueMicrotask(flush)
+      queueMicrotask(run)
     }
   }
 
   function cancelStoreFlush(entry: StoreEntry): void {
     entry.flushGeneration += 1
     entry.flushScheduled = false
+    entry.cooldownUntil = 0
     if (entry.flushTimer !== undefined) {
       clearTimeout(entry.flushTimer)
       entry.flushTimer = undefined

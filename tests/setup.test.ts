@@ -601,8 +601,7 @@ describe('createRuntime, configureMain & MirelRuntime', () => {
       baseRevision: 1,
       revision: 3,
       changes: [
-        // Preserve the first write across a possible sibling insertion.
-        { kind: 'prop', op: 'set', path: ['n'], value: 2 },
+        // Existing-key replacements cannot change key order, so the earlier write to `n` is pruned.
         { kind: 'prop', op: 'set', path: ['label'], value: 'v2' },
         { kind: 'prop', op: 'set', path: ['n'], value: 3 },
       ],
@@ -781,5 +780,82 @@ test('isolates throwing onError callbacks across request, action, and send phase
   } finally {
     runtime.dispose()
     store.dispose()
+  }
+})
+
+test('supports leading-edge interval batching for immediate idle delivery and coalesced bursts', async () => {
+  vi.useFakeTimers()
+  const store = createStore('leading-batch', { autoRegister: false, state: { n: 0 } })
+  const runtime = setupTestRuntime({ stores: [store], batching: { intervalMs: 20, leading: true } })
+  try {
+    const sender = new FakeSender(310)
+    expect(await invoke(event(sender), subscribeRequest('req-lead', store.name))).toEqual({ ok: true })
+    expect(sender.messages[0]?.message).toMatchObject({ type: 'SNAPSHOT', batchIntervalMs: 20 })
+
+    // First write after idle flushes on the next microtask without waiting for intervalMs.
+    store.set({ n: 1 })
+    await Promise.resolve()
+    const afterFirst = sender.messages.filter((m) => (m.message as { type: string }).type === 'COMMITS')
+    expect(afterFirst).toHaveLength(1)
+    expect(afterFirst[0]?.message).toMatchObject({ commits: [{ baseRevision: 0, revision: 1 }] })
+
+    // Subsequent writes within the cooldown window coalesce into one timed Range Commit.
+    await vi.advanceTimersByTimeAsync(5)
+    store.set({ n: 2 })
+    store.set({ n: 3 })
+    await Promise.resolve()
+    expect(sender.messages.filter((m) => (m.message as { type: string }).type === 'COMMITS')).toHaveLength(1)
+
+    await vi.advanceTimersByTimeAsync(14)
+    expect(sender.messages.filter((m) => (m.message as { type: string }).type === 'COMMITS')).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(1)
+    const afterBurst = sender.messages.filter((m) => (m.message as { type: string }).type === 'COMMITS')
+    expect(afterBurst).toHaveLength(2)
+    expect(afterBurst[1]?.message).toMatchObject({
+      commits: [
+        { baseRevision: 1, revision: 3, changes: [{ kind: 'prop', op: 'set', path: ['n'], value: 3 }] },
+      ],
+    })
+
+    // After the cooldown expires, the next isolated write flushes immediately again.
+    await vi.advanceTimersByTimeAsync(20)
+    store.set({ n: 4 })
+    await Promise.resolve()
+    expect(sender.messages.filter((m) => (m.message as { type: string }).type === 'COMMITS')).toHaveLength(3)
+  } finally {
+    runtime.dispose()
+    store.dispose()
+    vi.useRealTimers()
+  }
+})
+
+test('flushes queued commits early when maxBatchSize is reached and validates batching options', async () => {
+  vi.useFakeTimers()
+  expect(() => setupTestRuntime({ batching: { intervalMs: 16, maxBatchSize: 0 } })).toThrow(/maxBatchSize/)
+  expect(() => setupTestRuntime({ batching: { intervalMs: 16, maxBatchSize: 1.5 } })).toThrow(/maxBatchSize/)
+  expect(() =>
+    setupTestRuntime({ batching: { intervalMs: 16, leading: 'yes' as unknown as boolean } }),
+  ).toThrow(/leading/)
+
+  const store = createStore('max-batch', { autoRegister: false, state: { n: 0 } })
+  const runtime = setupTestRuntime({ stores: [store], batching: { intervalMs: 25, maxBatchSize: 2 } })
+  try {
+    const sender = new FakeSender(311)
+    expect(await invoke(event(sender), subscribeRequest('req-cap', store.name))).toEqual({ ok: true })
+
+    for (let i = 1; i <= 5; i += 1) store.set({ n: i })
+    const early = sender.messages.filter((m) => (m.message as { type: string }).type === 'COMMITS')
+    expect(early).toHaveLength(2)
+    expect(early[0]?.message).toMatchObject({ commits: [{ baseRevision: 0, revision: 2 }] })
+    expect(early[1]?.message).toMatchObject({ commits: [{ baseRevision: 2, revision: 4 }] })
+
+    await vi.advanceTimersByTimeAsync(25)
+    const all = sender.messages.filter((m) => (m.message as { type: string }).type === 'COMMITS')
+    expect(all).toHaveLength(3)
+    expect(all[2]?.message).toMatchObject({ commits: [{ baseRevision: 4, revision: 5 }] })
+  } finally {
+    runtime.dispose()
+    store.dispose()
+    vi.useRealTimers()
   }
 })

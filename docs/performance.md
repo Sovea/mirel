@@ -19,9 +19,12 @@ Main capture, in-memory delivery and real Electron actions.
 
 Main groups synchronous writes in a microtask by default. To collect updates
 over a longer window, set `batching: { intervalMs: 16 }` in `configureMain`.
-Contiguous commits can travel together while preserving the final revision.
-Waiting for a flush can add latency to subscribed actions. An interval does
-not guarantee a particular frame rate.
+Add `leading: true` to flush an isolated write on the next microtask while
+still coalescing bursts within `intervalMs`, and `maxBatchSize` to flush early
+when a burst exceeds a commit count cap. Contiguous commits can travel together
+while preserving the final revision. Waiting for a trailing flush can add
+latency to subscribed actions. An interval does not guarantee a particular
+frame rate.
 
 For a burst of edits that belong to one user gesture, start with
 [one action for the selection](actions.md#send-a-selection-in-one-action).

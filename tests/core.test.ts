@@ -1165,3 +1165,133 @@ test('applyWireChanges fast-paths single top-level string/append without mutatin
     ),
   ).toThrow(MirelError)
 })
+
+test('squashCommitBatch prunes existing-key and array/set writes to 1 per path and strips heavy order-anchor payloads', () => {
+  // 1. Main-compiled replacements on existing keys prune to 1 change per key (no order anchor).
+  let state: Record<string, unknown> = { doc: { body: 'init' }, updatedAt: 0 }
+  const existingCommits: { baseRevision: number; revision: number; changes: WireChange[] }[] = []
+  for (let i = 1; i <= 20; i += 1) {
+    const compiled = compilePartialWireChanges(state, {
+      doc: { body: 'x'.repeat(1024) + i },
+      updatedAt: i,
+    })!
+    existingCommits.push({ baseRevision: i - 1, revision: i, changes: compiled.changes })
+    state = compiled.nextState
+  }
+  const [squashedExisting] = squashCommitBatch(existingCommits)
+  expect(squashedExisting.changes).toHaveLength(2)
+  expect(applyWireChanges({ doc: { body: 'init' }, updatedAt: 0 }, squashedExisting.changes, true)).toEqual(
+    state,
+  )
+
+  // 2. Unknown/new keys keep an undefined placeholder anchor instead of retransmitting large overwritten payloads.
+  const largeOld = { blob: 'z'.repeat(8192) }
+  const newKeyCommits = [
+    {
+      baseRevision: 0,
+      revision: 1,
+      changes: [
+        { kind: 'prop', op: 'set', path: ['doc'], value: largeOld },
+        { kind: 'prop', op: 'set', path: ['other'], value: 1 },
+        { kind: 'map', op: 'set', path: ['m', 'a'], value: largeOld },
+        { kind: 'map', op: 'set', path: ['m', 'b'], value: 1 },
+      ] as WireChange[],
+    },
+    {
+      baseRevision: 1,
+      revision: 2,
+      changes: [
+        { kind: 'prop', op: 'set', path: ['doc'], value: { blob: 'final' } },
+        { kind: 'map', op: 'set', path: ['m', 'a'], value: { blob: 'final' } },
+      ] as WireChange[],
+    },
+  ]
+  const [squashedNew] = squashCommitBatch(newKeyCommits)
+  expect(squashedNew.changes).toEqual([
+    { kind: 'prop', op: 'set', path: ['doc'], value: undefined },
+    { kind: 'prop', op: 'set', path: ['other'], value: 1 },
+    { kind: 'map', op: 'set', path: ['m', 'a'], value: undefined },
+    { kind: 'map', op: 'set', path: ['m', 'b'], value: 1 },
+    { kind: 'prop', op: 'set', path: ['doc'], value: { blob: 'final' } },
+    { kind: 'map', op: 'set', path: ['m', 'a'], value: { blob: 'final' } },
+  ])
+  const appliedNew = applyWireChanges({ m: new Map<string, unknown>() }, squashedNew.changes, true) as {
+    doc: unknown
+    other: number
+    m: Map<string, unknown>
+  }
+  expect(Object.keys(appliedNew)).toEqual(['m', 'doc', 'other'])
+  expect([...appliedNew.m.keys()]).toEqual(['a', 'b'])
+  expect(appliedNew.doc).toEqual({ blob: 'final' })
+  expect(appliedNew.m.get('a')).toEqual({ blob: 'final' })
+
+  // 3. Alternating array element sets have no key-order semantics and prune directly to 1 per index.
+  const arraySetCommits = Array.from({ length: 10 }, (_, i) => ({
+    baseRevision: i,
+    revision: i + 1,
+    changes: [
+      { kind: 'array', op: 'set', path: ['arr', 0], value: i + 1 },
+      { kind: 'array', op: 'set', path: ['arr', 1], value: (i + 1) * 2 },
+    ] as WireChange[],
+  }))
+  const [squashedArr] = squashCommitBatch(arraySetCommits)
+  expect(squashedArr.changes).toEqual([
+    { kind: 'array', op: 'set', path: ['arr', 0], value: 10 },
+    { kind: 'array', op: 'set', path: ['arr', 1], value: 20 },
+  ])
+})
+
+test('squashCommitBatch fuses repeated dual-end sliding-window array/splice bursts in both orders and wrap-around', () => {
+  // 1. unshift + pop (tail delete then head insert, matching compactArraySplices order).
+  const initial100 = { rows: Array.from({ length: 100 }, (_, i) => i) }
+  const unshiftPopCommits = Array.from({ length: 20 }, (_, i) => ({
+    baseRevision: i,
+    revision: i + 1,
+    changes: [
+      { kind: 'array', op: 'splice', path: ['rows'], start: 99, deleteCount: 1 },
+      { kind: 'array', op: 'splice', path: ['rows'], start: 0, deleteCount: 0, items: [1000 + i] },
+    ] as WireChange[],
+  }))
+  const [squashedUnshiftPop] = squashCommitBatch(unshiftPopCommits)
+  expect(squashedUnshiftPop.changes).toHaveLength(2)
+  let expected1 = initial100
+  for (const commit of unshiftPopCommits) expected1 = applyWireChanges(expected1, commit.changes, true)
+  expect(applyWireChanges(initial100, squashedUnshiftPop.changes, true)).toEqual(expected1)
+
+  // 2. push + shift in tail-first order (compactArraySplices) and head-first order (draft shift() then push()).
+  for (const headFirst of [false, true]) {
+    const pushShiftCommits = Array.from({ length: 20 }, (_, i) => ({
+      baseRevision: i,
+      revision: i + 1,
+      changes: (headFirst
+        ? [
+            { kind: 'array', op: 'splice', path: ['rows'], start: 0, deleteCount: 1 },
+            { kind: 'array', op: 'splice', path: ['rows'], start: 99, deleteCount: 0, items: [2000 + i] },
+          ]
+        : [
+            { kind: 'array', op: 'splice', path: ['rows'], start: 100, deleteCount: 0, items: [2000 + i] },
+            { kind: 'array', op: 'splice', path: ['rows'], start: 0, deleteCount: 1 },
+          ]) as WireChange[],
+    }))
+    const [squashedPushShift] = squashCommitBatch(pushShiftCommits)
+    expect(squashedPushShift.changes).toHaveLength(2)
+    let expected = initial100
+    for (const commit of pushShiftCommits) expected = applyWireChanges(expected, commit.changes, true)
+    expect(applyWireChanges(initial100, squashedPushShift.changes, true)).toEqual(expected)
+  }
+
+  // 3. Full wrap-around (more shifts than initial length) stays exact without overlapping corruption.
+  const tiny = { rows: [0, 1, 2] }
+  const wrapCommits = Array.from({ length: 7 }, (_, i) => ({
+    baseRevision: i,
+    revision: i + 1,
+    changes: [
+      { kind: 'array', op: 'splice', path: ['rows'], start: 2, deleteCount: 1 },
+      { kind: 'array', op: 'splice', path: ['rows'], start: 0, deleteCount: 0, items: [10 + i] },
+    ] as WireChange[],
+  }))
+  const [squashedWrap] = squashCommitBatch(wrapCommits)
+  let expectedWrap = tiny
+  for (const commit of wrapCommits) expectedWrap = applyWireChanges(expectedWrap, commit.changes, true)
+  expect(applyWireChanges(tiny, squashedWrap.changes, true)).toEqual(expectedWrap)
+})

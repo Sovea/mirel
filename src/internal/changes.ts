@@ -64,6 +64,9 @@ export type WireChange =
     }
 
 const STRING_APPEND_MIN_PREFIX = 32
+// Tracks Main-compiled writes to keys already present in the prior state so batch
+// coalescing can prune overwritten replacements without preserving an insertion-order anchor.
+const existingKeyWrites = new WeakSet<WireChange>()
 
 export interface MutativePatchLike {
   readonly op: 'add' | 'replace' | 'remove'
@@ -103,8 +106,15 @@ export function compileWireChanges(
       typeof first.value === 'string'
         ? tryCompactStringAppend(previousState, first.path, first.value)
         : undefined
+    if (append) {
+      return { changes: [append], hasNonPrimitiveValues: false }
+    }
+    const change: WireChange = { kind: 'prop', op: 'set', path: [key], value: first.value }
+    if (Object.prototype.hasOwnProperty.call(previousState, key)) {
+      existingKeyWrites.add(change)
+    }
     return {
-      changes: [append ?? { kind: 'prop', op: 'set', path: [key], value: first.value }],
+      changes: [change],
       hasNonPrimitiveValues: false,
     }
   }
@@ -317,12 +327,20 @@ export function compileWireChanges(
           }
         }
         if (!isSyncPrimitive(patch.value)) hasNonPrimitiveValues = true
-        changes.push({
+        const mapChange: WireChange = {
           kind: 'map',
           op: 'set',
           path: [...patch.path],
           value: cloneSyncTree(patch.value, `patches[${patchIndex}].value`),
-        })
+        }
+        if (
+          patch.op === 'replace' &&
+          prevParent instanceof Map &&
+          prevParent.has(patch.path[patch.path.length - 1])
+        ) {
+          existingKeyWrites.add(mapChange)
+        }
+        changes.push(mapChange)
       } else {
         throw new MirelError('SYNC_FAILED', `Unsupported Map patch op "${String(patch.op)}".`)
       }
@@ -357,12 +375,22 @@ export function compileWireChanges(
         }
       }
       if (!isSyncPrimitive(patch.value)) hasNonPrimitiveValues = true
-      changes.push({
+      const propChange: WireChange = {
         kind: 'prop',
         op: 'set',
         path: [...patch.path],
         value: cloneSyncTree(patch.value, `patches[${patchIndex}].value`),
-      })
+      }
+      const propKey = patch.path[patch.path.length - 1]
+      if (
+        patch.op === 'replace' &&
+        typeof propKey === 'string' &&
+        isPlainObject(prevParent) &&
+        Object.prototype.hasOwnProperty.call(prevParent, propKey)
+      ) {
+        existingKeyWrites.add(propChange)
+      }
+      changes.push(propChange)
     } else {
       throw new MirelError('SYNC_FAILED', `Unsupported patch operation "${String(patch.op)}".`)
     }
@@ -449,7 +477,9 @@ export function compilePartialWireChanges<State extends object>(
     }
 
     const cloned = isSyncPrimitive(nextValue) ? nextValue : cloneSyncTree(nextValue, `set.${key}`)
-    changes.push({ kind: 'prop', op: 'set', path: [key], value: cloned })
+    const propChange: WireChange = { kind: 'prop', op: 'set', path: [key], value: cloned }
+    if (hadKey) existingKeyWrites.add(propChange)
+    changes.push(propChange)
     nextRecord[key] = cloned
   }
 
@@ -584,10 +614,18 @@ interface DeadPathNode {
 export function coalesceCommitBatch<CommitLike extends { readonly changes: readonly WireChange[] }>(
   commits: readonly CommitLike[],
 ): readonly CommitLike[] {
+  return coalesceCommitBatchInternal(commits, false)
+}
+
+function coalesceCommitBatchInternal<CommitLike extends { readonly changes: readonly WireChange[] }>(
+  commits: readonly CommitLike[],
+  stripAnchorValues: boolean,
+): readonly CommitLike[] {
   if (commits.length <= 1) return commits
 
   const root: DeadPathNode = { dead: false }
   let dropped: (Set<number> | undefined)[] | undefined
+  let anchors: (Set<number> | undefined)[] | undefined
   const markDropped = (commitIdx: number, changeIdx: number): void => {
     dropped ??= new Array<Set<number> | undefined>(commits.length)
     let set = dropped[commitIdx]
@@ -597,29 +635,57 @@ export function coalesceCommitBatch<CommitLike extends { readonly changes: reado
     }
     set.add(changeIdx)
   }
+  const markAnchor = (commitIdx: number, changeIdx: number): void => {
+    anchors ??= new Array<Set<number> | undefined>(commits.length)
+    let set = anchors[commitIdx]
+    if (!set) {
+      set = new Set()
+      anchors[commitIdx] = set
+    }
+    set.add(changeIdx)
+  }
 
   for (let commitIdx = commits.length - 1; commitIdx >= 0; commitIdx -= 1) {
     const changes = commits[commitIdx].changes
     if (changes.length === 0) continue
 
     for (let changeIdx = changes.length - 1; changeIdx >= 0; changeIdx -= 1) {
-      const keep = evaluateChangeLiveness(root, changes[changeIdx], commitIdx, changeIdx, markDropped)
+      const keep = evaluateChangeLiveness(
+        root,
+        changes[changeIdx],
+        commitIdx,
+        changeIdx,
+        markDropped,
+        stripAnchorValues ? markAnchor : undefined,
+      )
       if (!keep) markDropped(commitIdx, changeIdx)
     }
   }
 
-  if (!dropped) return commits
+  if (!dropped && !anchors) return commits
   const nextCommits = new Array<CommitLike>(commits.length)
   for (let commitIdx = 0; commitIdx < commits.length; commitIdx += 1) {
     const commit = commits[commitIdx]
-    const droppedIndices = dropped[commitIdx]
-    if (!droppedIndices) {
+    const droppedIndices = dropped?.[commitIdx]
+    const anchorIndices = anchors?.[commitIdx]
+    if (!droppedIndices && !anchorIndices) {
       nextCommits[commitIdx] = commit
       continue
     }
     const kept: WireChange[] = []
     for (let changeIdx = 0; changeIdx < commit.changes.length; changeIdx += 1) {
-      if (!droppedIndices.has(changeIdx)) kept.push(commit.changes[changeIdx])
+      if (droppedIndices?.has(changeIdx)) continue
+      const change = commit.changes[changeIdx]
+      if (
+        anchorIndices?.has(changeIdx) &&
+        (change.kind === 'prop' || change.kind === 'map') &&
+        change.op === 'set' &&
+        change.value !== undefined
+      ) {
+        kept.push({ kind: change.kind, op: 'set', path: change.path, value: undefined })
+      } else {
+        kept.push(change)
+      }
     }
     nextCommits[commitIdx] = { ...commit, changes: kept }
   }
@@ -628,6 +694,7 @@ export function coalesceCommitBatch<CommitLike extends { readonly changes: reado
 
 interface FuseNode {
   activeIndex?: number
+  partnerIndex?: number
   children?: Map<WirePathSegment, FuseNode>
 }
 
@@ -644,8 +711,8 @@ interface SpliceFusionBuffer {
  * Squashes a contiguous batch of Commits into a single Range Commit when possible:
  * 1. Prunes unconditionally superseded writes via {@link coalesceCommitBatch}.
  * 2. Fuses consecutive compatible `string/append`, string-set + `string/append`,
- *    and adjacent `array/splice` (tail-push, head-unshift, shift, pop) operations
- *    on the same path across disjoint intervening changes using a path Trie.
+ *    and adjacent or dual-end sliding-window `array/splice` (push, unshift, shift, pop)
+ *    operations on the same path across disjoint intervening changes using a path Trie.
  */
 export function squashCommitBatch<
   CommitLike extends {
@@ -663,7 +730,7 @@ export function squashCommitBatch<
     if (i > 0 && commit.baseRevision !== commits[i - 1].revision) return coalesceCommitBatch(commits)
   }
 
-  const pruned = coalesceCommitBatch(commits)
+  const pruned = coalesceCommitBatchInternal(commits, true)
   const merged: WireChange[] = []
   const spliceBuffers = new Map<number, SpliceFusionBuffer>()
   const fuseRoot: FuseNode = {}
@@ -679,8 +746,29 @@ export function squashCommitBatch<
         continue
       }
 
+      if (
+        change.kind === 'array' &&
+        change.op === 'splice' &&
+        prevIdx !== undefined &&
+        node.partnerIndex !== undefined &&
+        tryFusePartnerSplice(merged, spliceBuffers, node.partnerIndex, prevIdx, change)
+      ) {
+        continue
+      }
+
       const nextIdx = merged.length
       merged.push(change)
+      if (
+        change.kind === 'array' &&
+        change.op === 'splice' &&
+        prevIdx !== undefined &&
+        merged[prevIdx].kind === 'array' &&
+        merged[prevIdx].op === 'splice'
+      ) {
+        node.partnerIndex = prevIdx
+      } else {
+        node.partnerIndex = undefined
+      }
       node.activeIndex = isFusibleChange(change) ? nextIdx : undefined
     }
   }
@@ -737,6 +825,7 @@ function acquireFuseNode(root: FuseNode, path: readonly WirePathSegment[]): Fuse
   for (let i = 0; i < path.length; i += 1) {
     // Modifying any descendant invalidates fusion of any active ancestor operation (e.g. array splice).
     node.activeIndex = undefined
+    node.partnerIndex = undefined
     const segment = path[i]
     let children = node.children
     if (!children) {
@@ -875,12 +964,92 @@ function tryFuseChange(
   return false
 }
 
+function getSpliceBounds(
+  merged: readonly WireChange[],
+  spliceBuffers: ReadonlyMap<number, SpliceFusionBuffer>,
+  idx: number,
+): { readonly start: number; readonly deleteCount: number; readonly insertedCount: number } {
+  const buf = spliceBuffers.get(idx)
+  if (buf) return buf
+  const op = merged[idx] as Extract<WireChange, { kind: 'array'; op: 'splice' }>
+  return { start: op.start, deleteCount: op.deleteCount, insertedCount: op.items?.length ?? 0 }
+}
+
+function ensureSpliceBuffer(
+  merged: readonly WireChange[],
+  spliceBuffers: Map<number, SpliceFusionBuffer>,
+  idx: number,
+): SpliceFusionBuffer {
+  let buf = spliceBuffers.get(idx)
+  if (buf) return buf
+  const op = merged[idx] as Extract<WireChange, { kind: 'array'; op: 'splice' }>
+  buf = {
+    start: op.start,
+    deleteCount: op.deleteCount,
+    insertedCount: op.items?.length ?? 0,
+    headReversed: [],
+    tail: op.items ? [...op.items] : [],
+    path: op.path,
+  }
+  spliceBuffers.set(idx, buf)
+  return buf
+}
+
+/**
+ * Commutes a strictly non-overlapping `array/splice` past the most recent splice on the same
+ * array when it fuses directly with the partner end (supporting sliding-window `unshift+pop`
+ * and `push+shift` bursts in either order).
+ */
+function tryFusePartnerSplice(
+  merged: WireChange[],
+  spliceBuffers: Map<number, SpliceFusionBuffer>,
+  partnerIdx: number,
+  activeIdx: number,
+  next: Extract<WireChange, { kind: 'array'; op: 'splice' }>,
+): boolean {
+  const activeOp = merged[activeIdx]
+  const partnerOp = merged[partnerIdx]
+  if (
+    activeOp.kind !== 'array' ||
+    activeOp.op !== 'splice' ||
+    partnerOp.kind !== 'array' ||
+    partnerOp.op !== 'splice'
+  ) {
+    return false
+  }
+  const active = getSpliceBounds(merged, spliceBuffers, activeIdx)
+  const activeEndPost = active.start + active.insertedCount
+  const activeDelta = active.insertedCount - active.deleteCount
+
+  // Case 1: `next` lies strictly to the right of `active`; translate back to pre-`active` coordinates.
+  if (next.start >= activeEndPost) {
+    const shifted: Extract<WireChange, { kind: 'array'; op: 'splice' }> = {
+      ...next,
+      start: next.start - activeDelta,
+    }
+    return tryFuseChange(merged, spliceBuffers, partnerIdx, shifted)
+  }
+
+  // Case 2: `next` lies strictly to the left of `active`; fuse with `partner` and shift `active.start`.
+  if (next.start + next.deleteCount <= active.start) {
+    if (!tryFuseChange(merged, spliceBuffers, partnerIdx, next)) return false
+    const nextDelta = (next.items?.length ?? 0) - next.deleteCount
+    if (nextDelta !== 0) {
+      ensureSpliceBuffer(merged, spliceBuffers, activeIdx).start += nextDelta
+    }
+    return true
+  }
+
+  return false
+}
+
 function evaluateChangeLiveness(
   root: DeadPathNode,
   change: WireChange,
   commitIdx: number,
   changeIdx: number,
   markDropped: (commitIdx: number, changeIdx: number) => void,
+  markAnchor?: (commitIdx: number, changeIdx: number) => void,
 ): boolean {
   if (change.kind === 'string') return !isDeadPath(root, change.path)
   if (change.kind === 'array' && change.op === 'splice') {
@@ -906,17 +1075,19 @@ function evaluateChangeLiveness(
     node = child
   }
 
-  // A delete before a re-insertion moves a key to the end. At most one earlier write
-  // can establish a key's position before an intervening sibling; any write between it
-  // and the final overwrite is redundant for both values and insertion order.
+  // A delete before a re-insertion moves a key to the end. Existing-key replacements
+  // and array element sets cannot change key order and prune immediately; unknown new
+  // keys keep at most one order anchor (whose value is stripped in Range Commits).
   const deleting = change.op === 'delete'
   if (node.dead) {
-    if (node.deleted || (!deleting && parent.nextWrite === node)) return false
+    const orderInsensitive = change.kind === 'array' || existingKeyWrites.has(change)
+    if (node.deleted || (!deleting && (orderInsensitive || parent.nextWrite === node))) return false
     if (!deleting) {
       if (node.orderAnchor !== undefined) {
         markDropped(node.orderAnchor.commitIdx, node.orderAnchor.changeIdx)
       }
       node.orderAnchor = { commitIdx, changeIdx }
+      markAnchor?.(commitIdx, changeIdx)
       node.children = undefined
       node.nextWrite = undefined
       parent.nextWrite = node

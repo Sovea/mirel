@@ -58,7 +58,7 @@ endpoint can have only one active runtime per namespace.
 | `stores` | Initial singleton stores and scoped managers |
 | `namespace` | Channel namespace, default `mirel`. Match it in Preload. |
 | `authorize` | Synchronous or async [access policy](security.md) |
-| `batching` | `'microtask'` by default, or `{ intervalMs }` from 0 to 2,147,483,397 ms, leaving room for the recovery timer |
+| `batching` | `'microtask'` by default, or `{ intervalMs, leading?, maxBatchSize? }` (`intervalMs` from 0 to 2,147,483,397 ms, optional immediate idle flush via `leading: true`, optional early flush cap via `maxBatchSize`) |
 | `onError` | Receives a `MirelRuntimeErrorEvent` for request, send or action errors |
 | `diagnostics` | Receives a `MainDiagnosticEvent` for subscriptions, snapshot sends, batch flushes and renderer-initiated actions |
 | `ipcMain` | Injected IPC implementation, usually supplied by Electron |
