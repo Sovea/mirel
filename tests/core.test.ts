@@ -1107,3 +1107,61 @@ test('replays a fused splice larger than the engine argument limit without chang
     expect(input.xs).toEqual([-1, 42, -2])
   }
 })
+
+test('coalesceCommitBatch and squashCommitBatch prune intermediate writes across alternating multi-field bursts', () => {
+  const commits = Array.from({ length: 50 }, (_, i) => ({
+    baseRevision: i,
+    revision: i + 1,
+    changes: [
+      { kind: 'prop', op: 'set', path: ['x'], value: i + 1 },
+      { kind: 'prop', op: 'set', path: ['y'], value: (i + 1) * 10 },
+    ] as WireChange[],
+  }))
+
+  const coalesced = coalesceCommitBatch(commits)
+  const keptChanges = coalesced.flatMap((commit) => commit.changes)
+  // Keeps at most earliest order anchor + final value per key instead of O(N) writes.
+  expect(keptChanges.length).toBeLessThanOrEqual(4)
+  const [squashed] = squashCommitBatch(commits)
+  expect(squashed.baseRevision).toBe(0)
+  expect(squashed.revision).toBe(50)
+  expect(squashed.changes.length).toBeLessThanOrEqual(4)
+
+  // Exact equivalence for both fresh objects (key order) and partial-batch replay from any revision.
+  for (const initial of [{}, { y: 0 }, { x: 0 }]) {
+    let expected: Record<string, unknown> = initial
+    const intermediates: Record<string, unknown>[] = [expected]
+    for (const commit of commits) {
+      expected = applyWireChanges(expected, commit.changes, true)
+      intermediates.push(expected)
+    }
+
+    const fromSquashed = applyWireChanges(initial, squashed.changes, true)
+    expect(fromSquashed).toEqual(expected)
+    expect(Object.keys(fromSquashed)).toEqual(Object.keys(expected))
+
+    for (let start = 0; start < commits.length; start += 1) {
+      const replayed = applyWireChangeGroups(
+        intermediates[start]!,
+        coalesced.slice(start).map((commit) => commit.changes),
+        true,
+      )
+      expect(replayed).toEqual(expected)
+      expect(Object.keys(replayed)).toEqual(Object.keys(expected))
+    }
+  }
+})
+
+test('applyWireChanges fast-paths single top-level string/append without mutating base state', () => {
+  const base = { text: 'a'.repeat(40), count: 1 }
+  const next = applyWireChanges(base, [{ kind: 'string', op: 'append', path: ['text'], value: 'xyz' }], true)
+  expect(next).toEqual({ text: `${'a'.repeat(40)}xyz`, count: 1 })
+  expect(base.text).toBe('a'.repeat(40))
+  expect(() =>
+    applyWireChanges(
+      { count: 1 } as Record<string, unknown>,
+      [{ kind: 'string', op: 'append', path: ['text'], value: 'xyz' }],
+      true,
+    ),
+  ).toThrow(MirelError)
+})

@@ -571,6 +571,7 @@ interface DeadPathNode {
   children?: Map<WirePathSegment, DeadPathNode>
   deleted?: boolean
   nextWrite?: DeadPathNode
+  orderAnchor?: { readonly commitIdx: number; readonly changeIdx: number }
 }
 
 /**
@@ -586,43 +587,43 @@ export function coalesceCommitBatch<CommitLike extends { readonly changes: reado
   if (commits.length <= 1) return commits
 
   const root: DeadPathNode = { dead: false }
-  const nextCommits = new Array<CommitLike>(commits.length)
-  let prunedAny = false
+  let dropped: (Set<number> | undefined)[] | undefined
+  const markDropped = (commitIdx: number, changeIdx: number): void => {
+    dropped ??= new Array<Set<number> | undefined>(commits.length)
+    let set = dropped[commitIdx]
+    if (!set) {
+      set = new Set()
+      dropped[commitIdx] = set
+    }
+    set.add(changeIdx)
+  }
 
   for (let commitIdx = commits.length - 1; commitIdx >= 0; commitIdx -= 1) {
-    const commit = commits[commitIdx]
-    const changes = commit.changes
-    if (changes.length === 0) {
-      nextCommits[commitIdx] = commit
-      continue
-    }
+    const changes = commits[commitIdx].changes
+    if (changes.length === 0) continue
 
-    let keptReversed: WireChange[] | undefined
     for (let changeIdx = changes.length - 1; changeIdx >= 0; changeIdx -= 1) {
-      const change = changes[changeIdx]
-      const keep = evaluateChangeLiveness(root, change)
-      if (!keep) {
-        if (!keptReversed) {
-          keptReversed = []
-          for (let k = changes.length - 1; k > changeIdx; k -= 1) {
-            keptReversed.push(changes[k])
-          }
-        }
-        prunedAny = true
-      } else if (keptReversed) {
-        keptReversed.push(change)
-      }
-    }
-
-    if (keptReversed) {
-      keptReversed.reverse()
-      nextCommits[commitIdx] = { ...commit, changes: keptReversed }
-    } else {
-      nextCommits[commitIdx] = commit
+      const keep = evaluateChangeLiveness(root, changes[changeIdx], commitIdx, changeIdx, markDropped)
+      if (!keep) markDropped(commitIdx, changeIdx)
     }
   }
 
-  return prunedAny ? nextCommits : commits
+  if (!dropped) return commits
+  const nextCommits = new Array<CommitLike>(commits.length)
+  for (let commitIdx = 0; commitIdx < commits.length; commitIdx += 1) {
+    const commit = commits[commitIdx]
+    const droppedIndices = dropped[commitIdx]
+    if (!droppedIndices) {
+      nextCommits[commitIdx] = commit
+      continue
+    }
+    const kept: WireChange[] = []
+    for (let changeIdx = 0; changeIdx < commit.changes.length; changeIdx += 1) {
+      if (!droppedIndices.has(changeIdx)) kept.push(commit.changes[changeIdx])
+    }
+    nextCommits[commitIdx] = { ...commit, changes: kept }
+  }
+  return nextCommits
 }
 
 interface FuseNode {
@@ -874,7 +875,13 @@ function tryFuseChange(
   return false
 }
 
-function evaluateChangeLiveness(root: DeadPathNode, change: WireChange): boolean {
+function evaluateChangeLiveness(
+  root: DeadPathNode,
+  change: WireChange,
+  commitIdx: number,
+  changeIdx: number,
+  markDropped: (commitIdx: number, changeIdx: number) => void,
+): boolean {
   if (change.kind === 'string') return !isDeadPath(root, change.path)
   if (change.kind === 'array' && change.op === 'splice') {
     if (isDeadPath(root, change.path)) return false
@@ -899,12 +906,31 @@ function evaluateChangeLiveness(root: DeadPathNode, change: WireChange): boolean
     node = child
   }
 
-  // A delete before a re-insertion moves a key to the end. An earlier set may
-  // also establish its position relative to an intervening sibling insertion.
+  // A delete before a re-insertion moves a key to the end. At most one earlier write
+  // can establish a key's position before an intervening sibling; any write between it
+  // and the final overwrite is redundant for both values and insertion order.
   const deleting = change.op === 'delete'
-  if (node.dead && (node.deleted || (!deleting && parent.nextWrite === node))) return false
+  if (node.dead) {
+    if (node.deleted || (!deleting && parent.nextWrite === node)) return false
+    if (!deleting) {
+      if (node.orderAnchor !== undefined) {
+        markDropped(node.orderAnchor.commitIdx, node.orderAnchor.changeIdx)
+      }
+      node.orderAnchor = { commitIdx, changeIdx }
+      node.children = undefined
+      node.nextWrite = undefined
+      parent.nextWrite = node
+      return true
+    }
+    node.deleted = true
+    node.orderAnchor = undefined
+    node.children = undefined
+    node.nextWrite = undefined
+    return true
+  }
   node.dead = true
   node.deleted = deleting
+  node.orderAnchor = undefined
   node.children = undefined
   node.nextWrite = undefined
   if (!deleting) parent.nextWrite = node
@@ -971,17 +997,21 @@ export function applyWireChanges<State extends object>(
   }
 
   try {
-    // A single top-level scalar write only needs the root copy.
+    // A single top-level scalar write or string append only needs the root copy.
     const first = changes[0]
-    if (
-      changes.length === 1 &&
-      first.kind === 'prop' &&
-      first.op === 'set' &&
-      first.path.length === 1 &&
-      typeof first.path[0] === 'string' &&
-      isSyncPrimitive(first.value)
-    ) {
-      return { ...state, [first.path[0]]: first.value }
+    if (changes.length === 1 && first.path.length === 1 && typeof first.path[0] === 'string') {
+      const key = first.path[0]
+      if (first.kind === 'prop' && first.op === 'set' && isSyncPrimitive(first.value)) {
+        return { ...state, [key]: first.value }
+      }
+      if (
+        first.kind === 'string' &&
+        first.op === 'append' &&
+        Object.prototype.hasOwnProperty.call(state, key) &&
+        typeof (state as Record<string, unknown>)[key] === 'string'
+      ) {
+        return { ...state, [key]: (state as Record<string, string>)[key] + first.value }
+      }
     }
     const cloned = new WeakSet<object>()
     const nextRoot = ensureClonedContainer(state, cloned)

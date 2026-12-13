@@ -221,7 +221,16 @@ export function assertSyncValue(
         return
       }
       if (Array.isArray(object)) {
-        assertArrayOwnKeys(object, path)
+        const ownKeys = Reflect.ownKeys(object)
+        if (isDensePlainArrayKeys(ownKeys, object.length)) {
+          for (let index = 0; index < object.length; index += 1) {
+            path.push(index)
+            visit(readDataField(object, index, path), depth + 1)
+            path.pop()
+          }
+          return
+        }
+        assertArrayOwnKeys(object, path, ownKeys)
         for (let index = 0; index < object.length; index += 1) {
           if (!(index in object)) {
             path.push(index)
@@ -345,8 +354,17 @@ export function cloneSyncTree<T>(value: T, options: SyncValueValidationOptions |
         return copy
       }
       if (Array.isArray(object)) {
-        assertArrayOwnKeys(object, path)
+        const ownKeys = Reflect.ownKeys(object)
         const copy = new Array<unknown>(object.length)
+        if (isDensePlainArrayKeys(ownKeys, object.length)) {
+          for (let index = 0; index < object.length; index += 1) {
+            path.push(index)
+            copy[index] = clone(readDataField(object, index, path), depth + 1)
+            path.pop()
+          }
+          return copy
+        }
+        assertArrayOwnKeys(object, path, ownKeys)
         for (let index = 0; index < object.length; index += 1) {
           if (!(index in object)) {
             path.push(index)
@@ -453,7 +471,16 @@ function isNodeBuffer(value: ArrayBufferView): boolean {
 
 export function assertArrayShape(object: readonly unknown[], label: string): void {
   const path: (string | number)[] = [label]
-  assertArrayOwnKeys(object, path)
+  const ownKeys = Reflect.ownKeys(object)
+  if (isDensePlainArrayKeys(ownKeys, object.length)) {
+    for (let index = 0; index < object.length; index += 1) {
+      path.push(index)
+      readDataField(object, index, path)
+      path.pop()
+    }
+    return
+  }
+  assertArrayOwnKeys(object, path, ownKeys)
   for (let index = 0; index < object.length; index += 1) {
     if (!(index in object)) {
       path.push(index)
@@ -462,8 +489,17 @@ export function assertArrayShape(object: readonly unknown[], label: string): voi
   }
 }
 
-function assertArrayOwnKeys(object: readonly unknown[], path: (string | number)[]): void {
-  for (const key of Reflect.ownKeys(object)) {
+// Per OrdinaryOwnPropertyKeys, dense arrays without custom or symbol keys have exact keys [0..length-1, 'length'].
+function isDensePlainArrayKeys(ownKeys: readonly PropertyKey[], length: number): boolean {
+  return ownKeys.length === length + 1 && ownKeys[length] === 'length'
+}
+
+function assertArrayOwnKeys(
+  object: readonly unknown[],
+  path: (string | number)[],
+  ownKeys: readonly PropertyKey[] = Reflect.ownKeys(object),
+): void {
+  for (const key of ownKeys) {
     if (key === 'length') continue
     if (typeof key === 'symbol' || !isArrayIndex(key, object.length)) {
       path.push(String(key))

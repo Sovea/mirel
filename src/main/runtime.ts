@@ -685,7 +685,8 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
     else diagnostics?.({ type: 'subscription:open', subscribers: subscribers.size })
     try {
       const started = diagnostics ? performance.now() : 0
-      const state = cloneSyncTree(store.getState(), `${store.name}.snapshot`) as SyncRecord
+      // MainStore state is already validated and immutable by contract; IPC serializes synchronously.
+      const state = store.getState() as SyncRecord
       const sent = send(subscriber, {
         type: 'SNAPSHOT',
         ...(batchIntervalMs !== undefined ? { batchIntervalMs } : {}),

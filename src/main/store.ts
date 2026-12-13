@@ -361,8 +361,8 @@ export class MainStore<
     const reuse =
       guard?.eligible &&
       compiled.changes.length === 1 &&
-      change.kind === 'prop' &&
-      change.op === 'set' &&
+      ((change.kind === 'prop' && change.op === 'set') ||
+        (change.kind === 'string' && change.op === 'append')) &&
       change.path.length === 1 &&
       !compiled.hasNonPrimitiveValues &&
       Object.getPrototypeOf(draftResult) === Object.prototype
