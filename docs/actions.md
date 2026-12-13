@@ -40,6 +40,46 @@ snapshot. This also applies when a handler writes and then throws. The
 recovery timer starts only after a result arrives. Use `invoke` with
 `timeoutMs` to limit the entire call, including the wait for Main to reply.
 
+## Send a selection in one action
+
+If the user marks a selection as read, send the selected IDs together.
+One handler can check the whole selection before writing, and one `set`
+can commit the change atomically. With per-message permissions, check
+access to every ID in Main before calling `set`.
+
+```ts
+// main/inbox.ts
+import { createStore } from '@sovea/mirel/main'
+
+export const inbox = createStore('inbox', {
+  state: { unread: new Set(['a', 'b', 'c']) },
+  actions: (set, get) => ({
+    markRead(ids: string[]) {
+      if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string')) {
+        throw new Error('Expected an array of message IDs.')
+      }
+      set(draft => {
+        for (const id of ids) draft.unread.delete(id)
+      })
+      return get().unread.size
+    },
+  }),
+})
+```
+
+```ts
+// renderer/inbox.ts
+import { createStore } from '@sovea/mirel/renderer'
+import type { inbox } from '../main/inbox'
+
+const client = createStore<typeof inbox>('inbox')
+export const markSelectionRead = (ids: string[]) => client.actions.markRead(ids)
+```
+
+Keep independent actions when items have separate cancellation, result
+or retry requirements. Main's [batching interval](performance.md#batch-deliberately)
+groups outgoing updates. Each incoming action still incurs its own request.
+
 ## Cancel work in Main
 
 Pass an `AbortSignal` or a positive `timeoutMs` to `invoke`. Main creates its

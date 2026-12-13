@@ -98,6 +98,7 @@
     "test:e2e": "pnpm run build && pnpm run build:e2e-fixtures && vitest run --config vitest.e2e.config.ts",
     "build:e2e-fixtures": "node scripts/build-e2e-fixtures.mjs",
     "bench": "vitest bench benchmarks --run && vitest run benchmarks/metrics.test.ts",
+    "bench:electron": "pnpm run build && pnpm run build:e2e-fixtures && electron benchmarks/electron/main.mjs",
     "typecheck": "tsc --noEmit",
     "check": "pnpm run lint && pnpm run build && pnpm run typecheck && pnpm run test:docs && pnpm run test:run && pnpm run test:exports",
     "release": "bumpp",

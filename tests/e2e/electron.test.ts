@@ -22,14 +22,43 @@ test('ESM main + sandboxed preload + React hook synchronize cleanly in Electron 
   expect(result.output).toContain('MIREL_E2E_ESM_OK')
 })
 
-function runElectron(fixture: string): Promise<{ code: number | null; output: string }> {
+test.each(['microtask', 'interval'])(
+  'two-window benchmark verifies every operation with %s batching',
+  async (batching) => {
+    const fixture = resolve(testDirectory, '../../benchmarks/electron/main.mjs')
+    const flags = batching === 'interval' ? ['--batched'] : []
+    const result = await runElectron(fixture, '--smoke', ...flags)
+    expect(result.code, result.output).toBe(0)
+    const line = result.output.split(/\r?\n/).find((line) => line.startsWith('{"electron":'))
+    expect(line, result.output).toBeDefined()
+    const report = JSON.parse(line!)
+    expect(report).toMatchObject({
+      batching: batching === 'interval' ? { intervalMs: 16 } : 'microtask',
+      warmup: 1,
+      samples: 2,
+      calls: 111,
+      revision: 204,
+      results: {
+        increment: { messagesPerWindow: [1, 1] },
+        append: { messagesPerWindow: [1, 1] },
+        deep: { messagesPerWindow: [1, 1] },
+        calls: { requests: 32, commits: 32 },
+        loop: { requests: 1, commits: 32, messagesPerWindow: [1, 1] },
+        add: { requests: 1, commits: 1, messagesPerWindow: [1, 1] },
+      },
+    })
+    expect(report.readyMs).toHaveLength(2)
+  },
+)
+
+function runElectron(fixture: string, ...args: string[]): Promise<{ code: number | null; output: string }> {
   return new Promise((resolveResult, reject) => {
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ELECTRON_DISABLE_SECURITY_WARNINGS: 'true',
     }
     delete env.ELECTRON_RUN_AS_NODE
-    const child = spawn(electronPath, ['--no-sandbox', fixture], {
+    const child = spawn(electronPath, ['--no-sandbox', fixture, ...args], {
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -48,7 +77,7 @@ function runElectron(fixture: string): Promise<{ code: number | null; output: st
       clearTimeout(timeout)
       reject(error)
     })
-    child.on('exit', (code) => {
+    child.on('close', (code) => {
       clearTimeout(timeout)
       resolveResult({ code, output })
     })

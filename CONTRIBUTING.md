@@ -12,14 +12,18 @@ Read [AGENTS.md](AGENTS.md) and the documents in [docs/](docs/) to understand Mi
 pnpm install
 pnpm check       # lint + build + typecheck + docs + unit/property/React tests + exports/publint/attw
 pnpm test:e2e    # real multi-window Electron CJS & ESM E2E tests
-pnpm bench       # performance benchmarks & payload size metrics
+pnpm bench       # in-memory benchmarks and payload size metrics
+pnpm bench:electron  # real two-window delivery and action timings
 ```
 
-On headless Linux environments, run Electron E2E with Xvfb:
+On headless Linux, run the Electron checks with Xvfb.
 
 ```bash
 xvfb-run --auto-servernum pnpm test:e2e
+xvfb-run --auto-servernum pnpm bench:electron
 ```
+
+See the [benchmark procedure](benchmarks/README.md) for batching modes and timing definitions.
 
 ## Documentation examples
 

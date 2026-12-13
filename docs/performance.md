@@ -23,9 +23,20 @@ Contiguous commits can travel together while preserving the final revision.
 Waiting for a flush can add latency to subscribed actions. An interval does
 not guarantee a particular frame rate.
 
+For a burst of edits that belong to one user gesture, start with
+[one action for the selection](actions.md#send-a-selection-in-one-action).
+Use a single `set` for one atomic change. If a handler needs several
+synchronous writes, microtask batching can deliver them in one message
+while preserving their individual revisions.
+
 A selector can avoid rendering a component. It does not reduce the data
 sent to a subscribed store. Multiple handles on one connection can share
 a snapshot and stream. Separate windows each receive their own messages.
+
+For example, a progress window can subscribe to a small store containing
+only `completed` and `total`. Keep the full job list in a separate store
+when the two can refresh independently. If a reader must see the list
+and progress at exactly the same revision, keep them in one store.
 
 ## Observe synchronization
 
@@ -96,6 +107,7 @@ with the application. Diagnostics add no IPC messages or payload serialization.
 The [Linux measurements](../benchmarks/results/2026-12-12-linux.md) include
 both a local intermediate build and a Git baseline. They show why a
 counter update in a store with 10,000 records and an edit inside that
-array should be measured separately. Real Electron timing ends when the
-initiating action settles. Measure the second window and paint separately
-if those affect your workflow.
+array should be measured separately. Those Electron timings end when the
+initiating action settles. The [two-window benchmark](../benchmarks/README.md#two-window-delivery)
+also records action replies, local visibility and confirmation from a
+second window. Measure paint separately if it affects your workflow.
