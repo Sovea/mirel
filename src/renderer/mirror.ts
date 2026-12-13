@@ -52,8 +52,11 @@ export class Mirror {
   #pendingSnapshot?: { requestId: string; hostEpoch?: string; minRevision: number }
   #pendingCommitMessages: CommitsMessage[] = []
   #timer?: ReturnType<typeof setTimeout>
+  #timerTarget = 0
   #batchIntervalMs = 0
   #knownRevision = 0
+  #nextDeadlineTarget = 0
+  #nextDeadlineAt = 0
   #revision = 0
   #phase: MirrorPhase = 'idle'
   #hostEpoch?: string
@@ -102,19 +105,21 @@ export class Mirror {
   #stopTimer() {
     if (this.#timer !== undefined) clearTimeout(this.#timer)
     this.#timer = undefined
+    this.#timerTarget = 0
+    this.#nextDeadlineTarget = 0
+    this.#nextDeadlineAt = 0
   }
 
-  // Keep the first deadline even if newer results arrive. A caller may leave
-  // while other subscribers still need the highest known revision.
-  expectRevision(target: number) {
-    if (this.#closed || this.#phase !== 'ready' || target <= this.#revision) return
-    this.#knownRevision = Math.max(target, this.#knownRevision)
-    if (this.#timer !== undefined) return
+  #scheduleRevisionTimer(target: number, delayMs: number) {
     const stream = this.#streamId
+    this.#timerTarget = target
     this.#timer = setTimeout(() => {
       if (this.#closed || this.#phase !== 'ready' || this.#streamId !== stream) return
       this.#timer = undefined
+      this.#timerTarget = 0
       if (this.#revision < target) {
+        this.#nextDeadlineTarget = 0
+        this.#nextDeadlineAt = 0
         this.resync(
           new MirelError('SYNC_FAILED', 'Timed out waiting for a known revision.', {
             reason: 'revision-timeout',
@@ -124,9 +129,33 @@ export class Mirror {
           'revision-timeout',
         )
       } else if (this.#revision < this.#knownRevision) {
-        this.expectRevision(this.#knownRevision)
+        const nextTarget =
+          this.#nextDeadlineTarget > this.#revision ? this.#nextDeadlineTarget : this.#knownRevision
+        const remaining =
+          this.#nextDeadlineAt > 0
+            ? Math.max(0, this.#nextDeadlineAt - Date.now())
+            : this.#batchIntervalMs + COMMIT_GRACE_MS
+        this.#nextDeadlineTarget = 0
+        this.#nextDeadlineAt = 0
+        this.#scheduleRevisionTimer(nextTarget, remaining)
       }
-    }, this.#batchIntervalMs + COMMIT_GRACE_MS)
+    }, delayMs)
+  }
+
+  // Keep the first deadline even if newer results arrive. A caller may leave
+  // while other subscribers still need the highest known revision.
+  expectRevision(target: number) {
+    if (this.#closed || this.#phase !== 'ready' || target <= this.#revision) return
+    const waitMs = this.#batchIntervalMs + COMMIT_GRACE_MS
+    this.#knownRevision = Math.max(target, this.#knownRevision)
+    if (this.#timer !== undefined) {
+      if (target > this.#timerTarget && this.#nextDeadlineAt === 0) {
+        this.#nextDeadlineTarget = target
+        this.#nextDeadlineAt = Date.now() + waitMs
+      }
+      return
+    }
+    this.#scheduleRevisionTimer(target, waitMs)
   }
 
   #waitForSnapshot(requestId: string, acknowledged: boolean) {
@@ -196,18 +225,23 @@ export class Mirror {
             this.#waitForSnapshot(requestId, true)
             return
           }
-          const failure =
-            isRecord(result) && result.ok === false && isSerializedMirelError(result.error)
-              ? deserializeError(result.error)
-              : new MirelError('INVALID_MESSAGE', 'Invalid subscription response.')
-          this.fail(failure)
+          if (isRecord(result) && result.ok === false && isSerializedMirelError(result.error)) {
+            const failure = deserializeError(result.error)
+            this.fail(failure, failure.code === 'TRANSPORT_DISCONNECTED' ? 'disconnected' : 'request-failed')
+            return
+          }
+          this.fail(new MirelError('INVALID_MESSAGE', 'Invalid subscription response.'), 'invalid-stream')
         },
         (reason) => {
-          if (this.#pendingSnapshot === pending) this.fail(toMirelError(reason, 'TRANSPORT_DISCONNECTED'))
+          if (this.#pendingSnapshot === pending) {
+            this.fail(toMirelError(reason, 'TRANSPORT_DISCONNECTED'), 'disconnected')
+          }
         },
       )
     } catch (reason) {
-      if (this.#pendingSnapshot === pending) this.fail(toMirelError(reason, 'TRANSPORT_DISCONNECTED'))
+      if (this.#pendingSnapshot === pending) {
+        this.fail(toMirelError(reason, 'TRANSPORT_DISCONNECTED'), 'disconnected')
+      }
     }
   }
 
@@ -381,7 +415,20 @@ export class Mirror {
       })
       this.#data = applied.state
       this.#revision = applied.revision
-      if (this.#timer !== undefined && this.#revision >= this.#knownRevision) this.#stopTimer()
+      if (this.#timer !== undefined) {
+        if (this.#revision >= this.#knownRevision) {
+          this.#stopTimer()
+        } else if (this.#revision >= this.#timerTarget) {
+          const nextTarget =
+            this.#nextDeadlineTarget > this.#revision ? this.#nextDeadlineTarget : this.#knownRevision
+          const remaining =
+            this.#nextDeadlineAt > 0
+              ? Math.max(0, this.#nextDeadlineAt - Date.now())
+              : this.#batchIntervalMs + COMMIT_GRACE_MS
+          this.#stopTimer()
+          this.#scheduleRevisionTimer(nextTarget, remaining)
+        }
+      }
       this.#publish('ready')
     } catch (error) {
       this.resync(error)

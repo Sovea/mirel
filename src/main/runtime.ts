@@ -153,6 +153,10 @@ bindDefaultRegistryHooks({
       defaultPendingStores.set(target.name, target)
       return
     }
+    const existing = defaultPendingStores.get(target.name)
+    if (existing && !existing.disposed && existing !== target) {
+      throw new MirelError('DUPLICATE_STORE', `Store "${target.name}" is registered more than once.`)
+    }
     defaultPendingStores.set(target.name, target)
     scheduleDefaultRuntimeBoot()
   },
@@ -534,7 +538,7 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
       establishStream(sender, entry, request.requestId, request.subscriptionId, key, signal)
       return { ok: true }
     } catch (error) {
-      options.onError?.({
+      reportError({
         phase: 'request',
         ...(requestStore !== undefined ? { store: requestStore } : {}),
         ...(requestAction !== undefined ? { action: requestAction } : {}),
@@ -605,7 +609,7 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
           ),
         }
       }
-      options.onError?.({
+      reportError({
         phase: 'action',
         store: store.name,
         action: request.action,
@@ -826,7 +830,7 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
       subscriber.sender.send(msgChannel, message)
       return true
     } catch (error) {
-      options.onError?.({
+      reportError({
         phase: 'send',
         store: subscriber.store.name,
         webContentsId: subscriber.sender.id,
@@ -834,6 +838,14 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
       })
       removeSubscriber(subscriber)
       return false
+    }
+  }
+
+  function reportError(event: MirelRuntimeErrorEvent): void {
+    try {
+      options.onError?.(event)
+    } catch {
+      /* A diagnostic callback must not break IPC error boundaries or sibling delivery. */
     }
   }
 

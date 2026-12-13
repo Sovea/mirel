@@ -6,11 +6,16 @@ export const PROTOCOL_VERSION = 1 as const
 export const DEFAULT_NAMESPACE = 'mirel'
 
 // Leave room for the renderer's grace period in a signed 32-bit timer delay.
+export const MAX_TIMER_MS = 2_147_483_647
 export const COMMIT_GRACE_MS = 250
-export const MAX_BATCH_INTERVAL_MS = 2_147_483_647 - COMMIT_GRACE_MS
+export const MAX_BATCH_INTERVAL_MS = MAX_TIMER_MS - COMMIT_GRACE_MS
 
 export function isBatchInterval(value: unknown): value is number {
   return typeof value === 'number' && value >= 0 && value <= MAX_BATCH_INTERVAL_MS
+}
+
+export function isValidTimerDelay(value: unknown, allowZero = true): value is number {
+  return typeof value === 'number' && (allowZero ? value >= 0 : value > 0) && value <= MAX_TIMER_MS
 }
 
 const NAMESPACE_RE = /^[a-zA-Z0-9._-]{1,64}$/

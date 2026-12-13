@@ -1,4 +1,5 @@
 import { MirelError } from '../internal/errors'
+import { MAX_TIMER_MS, isValidTimerDelay } from '../internal/protocol'
 import {
   type ActionMap,
   type ScopedStoreActions,
@@ -122,11 +123,8 @@ export function createScopedStore<Store extends ScopedStoreLike>(
     > {
   assertStoreName(name)
   const version = normalizeVersion(options.version)
-  if (
-    options.idleReleaseMs !== undefined &&
-    (!Number.isFinite(options.idleReleaseMs) || options.idleReleaseMs < 0)
-  ) {
-    throw new MirelError('INVALID_CONTRACT', 'idleReleaseMs must be a non-negative finite number.')
+  if (options.idleReleaseMs !== undefined && !isValidTimerDelay(options.idleReleaseMs, true)) {
+    throw new MirelError('INVALID_CONTRACT', `idleReleaseMs must be between 0 and ${MAX_TIMER_MS}.`)
   }
 
   let sharedExplicitTransport: Transport | undefined = options.transport
@@ -213,7 +211,10 @@ export function createScopedStore<Store extends ScopedStoreLike>(
       assertActive()
       assertScopeId(scopeId)
       const existing = stores.get(scopeId)
-      if (existing) return existing
+      if (existing) {
+        if (idleTimers.has(scopeId)) scheduleIdleRelease(scopeId)
+        return existing
+      }
 
       const wireName = formatScopedStoreName(name, scopeId) as `${ScopedStoreName<Store>}:${string}`
       const resolvedInitialState =

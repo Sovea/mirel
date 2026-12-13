@@ -725,3 +725,61 @@ test('disposing an auto-registered store cannot remove a replacement registered 
     runtime.dispose()
   }
 })
+
+test('rejects duplicate auto-registered store names before configureMain() runs', () => {
+  const first = createStore('auto-duplicate-preboot', { state: { n: 0 } })
+  try {
+    expect(() => createStore('auto-duplicate-preboot', { state: { n: 1 } })).toThrow(/more than once/)
+  } finally {
+    first.dispose()
+  }
+})
+
+test('isolates throwing onError callbacks across request, action, and send phases without dropping sibling delivery', async () => {
+  const store = createStore('on-error-isolation', {
+    autoRegister: false,
+    state: { count: 0 },
+    actions: () => ({
+      boom() {
+        throw new Error('handler failure')
+      },
+    }),
+  })
+  const onError = vi.fn(() => {
+    throw new Error('onError crashed')
+  })
+  const runtime = setupTestRuntime({ stores: [store], onError })
+  try {
+    const failingSender = new FakeSender(301)
+    const healthySender = new FakeSender(302)
+    await expect(invoke(event(failingSender), null)).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'INVALID_MESSAGE' },
+    })
+    await expect(
+      invoke(
+        event(failingSender),
+        makeRequest({ type: 'ACTION', action: 'boom', args: [], commandId: 'cmd-boom' }, store.name),
+      ),
+    ).resolves.toMatchObject({
+      type: 'ACTION_RESULT',
+      ok: false,
+      error: { code: 'ACTION_FAILED', message: 'handler failure' },
+    })
+
+    expect(await invoke(event(failingSender), subscribeRequest('req-fail', store.name))).toEqual({ ok: true })
+    expect(await invoke(event(healthySender), subscribeRequest('req-ok', store.name))).toEqual({ ok: true })
+    failingSender.throwOnSend = true
+    store.set({ count: 1 })
+    await Promise.resolve()
+    expect(healthySender.messages.at(-1)?.message).toMatchObject({
+      type: 'COMMITS',
+      commits: [{ baseRevision: 0, revision: 1 }],
+    })
+    expect(failingSender.listeners.size).toBe(0)
+    expect(onError).toHaveBeenCalledTimes(3)
+  } finally {
+    runtime.dispose()
+    store.dispose()
+  }
+})

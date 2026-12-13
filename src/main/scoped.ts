@@ -1,4 +1,5 @@
 import { MirelError } from '../internal/errors'
+import { MAX_TIMER_MS, isValidTimerDelay } from '../internal/protocol'
 import { type ValidSyncState, cloneSyncTree, isPlainObject } from '../internal/sync-value'
 import {
   type ActionMap,
@@ -88,8 +89,8 @@ export class MainScopedStore<
     if (!options || typeof options !== 'object') {
       throw new MirelError('INVALID_CONTRACT', 'createScopedStore() requires an options object.')
     }
-    if (options.idleTtlMs !== undefined && (!Number.isFinite(options.idleTtlMs) || options.idleTtlMs < 0)) {
-      throw new MirelError('INVALID_CONTRACT', 'idleTtlMs must be a non-negative finite number.')
+    if (options.idleTtlMs !== undefined && !isValidTimerDelay(options.idleTtlMs, true)) {
+      throw new MirelError('INVALID_CONTRACT', `idleTtlMs must be between 0 and ${MAX_TIMER_MS}.`)
     }
 
     const version = normalizeVersion(options.version)
@@ -212,10 +213,17 @@ export class MainScopedStore<
 
     const entries = [...this.#stores.entries()]
     this.#stores.clear()
+    let firstError: unknown
+    let hasError = false
     for (const [scopeId, store] of entries) {
       this.#runtimeHooks?.unregisterInstance(store.name)
       try {
         this.#options.onDispose?.(scopeId, store)
+      } catch (error) {
+        if (!hasError) {
+          firstError = error
+          hasError = true
+        }
       } finally {
         if (!store.disposed) store.dispose()
       }
@@ -224,6 +232,7 @@ export class MainScopedStore<
     if (this.#autoRegistered) {
       notifyDefaultStoreDisposed(this)
     }
+    if (hasError) throw firstError
   }
 
   #evictInternal(scopeId: string): boolean {

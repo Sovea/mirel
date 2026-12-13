@@ -391,18 +391,26 @@ export class MainStore<
       try {
         listener(commit)
       } catch (error) {
-        this.#onListenerError?.(error)
+        this.#reportListenerError(error)
       }
     }
     for (const listener of [...this.#stateListeners]) {
       try {
         listener(nextState, previousState)
       } catch (error) {
-        this.#onListenerError?.(error)
+        this.#reportListenerError(error)
       }
     }
 
     return revision
+  }
+
+  #reportListenerError(error: unknown): void {
+    try {
+      this.#onListenerError?.(error)
+    } catch {
+      /* A diagnostic callback must not interrupt sibling listeners. */
+    }
   }
 
   #assertActive(): void {

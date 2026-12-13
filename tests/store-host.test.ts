@@ -329,6 +329,34 @@ describe('MainStore (createStore)', () => {
     expect(store.getState().meta).toEqual({ source: 'draft' })
   })
 
+  test('isolates throwing onListenerError callbacks without skipping sibling state or commit listeners', () => {
+    const seenState: number[] = []
+    const seenCommits: number[] = []
+    const store = createStore('listener-error-isolation', {
+      autoRegister: false,
+      state: { count: 0 },
+      onListenerError() {
+        throw new Error('diagnostic failed')
+      },
+    })
+    subscribeHostCommits(store, () => {
+      throw new Error('commit listener 1 failed')
+    })
+    subscribeHostCommits(store, (commit) => {
+      seenCommits.push(commit.revision)
+    })
+    store.subscribe(() => {
+      throw new Error('state listener 1 failed')
+    })
+    store.subscribe((state) => {
+      seenState.push(state.count)
+    })
+    expect(store.set({ count: 1 })).toBe(1)
+    expect(seenCommits).toEqual([1])
+    expect(seenState).toEqual([1])
+    store.dispose()
+  })
+
   test('has explicit disposer semantics', () => {
     const { store } = fixture()
     expect(store.disposed).toBe(false)

@@ -7,9 +7,11 @@ import {
 } from '../internal/errors'
 import {
   type ActionResultMessage,
+  MAX_TIMER_MS,
   PROTOCOL_VERSION,
   type RendererRequest,
   envelope,
+  isValidTimerDelay,
 } from '../internal/protocol'
 import { cloneSyncTree, isPlainObject } from '../internal/sync-value'
 import {
@@ -308,8 +310,10 @@ export class RendererStore<
     if (options.signal?.aborted) {
       return Promise.reject(new MirelError('ABORTED', `Action "${actionName}" was aborted before dispatch.`))
     }
-    if (options.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)) {
-      return Promise.reject(new MirelError('INVALID_ACTION', 'timeoutMs must be a positive finite number.'))
+    if (options.timeoutMs !== undefined && !isValidTimerDelay(options.timeoutMs, false)) {
+      return Promise.reject(
+        new MirelError('INVALID_ACTION', `timeoutMs must be a positive finite number up to ${MAX_TIMER_MS}.`),
+      )
     }
 
     let clonedArgs: readonly unknown[]
@@ -536,7 +540,12 @@ export class RendererStore<
         else action.timing = undefined
       }
       action.response = response
-      if (action.release && this.#mirror && this.#mirror.hostEpoch !== response.hostEpoch) {
+      if (
+        action.release &&
+        this.#mirror &&
+        this.#mirror.hostEpoch !== undefined &&
+        this.#mirror.hostEpoch !== response.hostEpoch
+      ) {
         this.#mirror.resync(
           new MirelError('SYNC_FAILED', 'Action result belongs to a different host epoch.'),
           'host-change',

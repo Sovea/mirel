@@ -312,4 +312,71 @@ describe('Scoped Store end-to-end', () => {
     scopedClient.dispose()
     env.dispose()
   })
+
+  test('completes full cleanup when onDispose throws during dispose() and enforces 32-bit timer bounds', () => {
+    expect(() =>
+      createMainScopedStore('overflow-main', {
+        autoRegister: false,
+        state: { n: 0 },
+        idleTtlMs: 2_147_483_648,
+      }),
+    ).toThrow(/idleTtlMs/)
+    expect(() =>
+      createRendererScopedStore('overflow-renderer', {
+        idleReleaseMs: 2_147_483_648,
+      }),
+    ).toThrow(/idleReleaseMs/)
+
+    const disposedIds: string[] = []
+    const manager = createMainScopedStore('dispose-throw', {
+      autoRegister: false,
+      state: (id) => ({ id }),
+      onDispose(id) {
+        disposedIds.push(id)
+        if (id === 'a') throw new Error('boom-a')
+      },
+    })
+    const env = createTestRuntime({ stores: [manager] })
+    const storeA = manager.getOrCreate('a')
+    const storeB = manager.getOrCreate('b')
+
+    expect(() => manager.dispose()).toThrow('boom-a')
+    expect(disposedIds).toEqual(['a', 'b'])
+    expect(storeA.disposed).toBe(true)
+    expect(storeB.disposed).toBe(true)
+    expect(manager.disposed).toBe(true)
+    env.dispose()
+  })
+
+  test('refreshes idleReleaseMs when get() accesses an idle cached scope', async () => {
+    vi.useFakeTimers()
+    const docs = createMainScopedStore('refresh-idle', {
+      autoRegister: false,
+      state: { value: 0 },
+    })
+    const env = createTestRuntime({ stores: [docs] })
+    const win = env.createWindow()
+    const scopedClient = win.createScopedStore<typeof docs>('refresh-idle', {
+      idleReleaseMs: 100,
+    })
+    try {
+      const stop = scopedClient.get('doc-1').subscribe(() => {})
+      await scopedClient.get('doc-1').ready()
+      stop()
+      await vi.advanceTimersByTimeAsync(0)
+      await vi.advanceTimersByTimeAsync(70)
+      expect(scopedClient.has('doc-1')).toBe(true)
+      // Re-reading via get() extends the idle release deadline from now.
+      scopedClient.get('doc-1')
+      await vi.advanceTimersByTimeAsync(70)
+      expect(scopedClient.has('doc-1')).toBe(true)
+      await vi.advanceTimersByTimeAsync(30)
+      expect(scopedClient.has('doc-1')).toBe(false)
+    } finally {
+      scopedClient.dispose()
+      env.dispose()
+      docs.dispose()
+      vi.useRealTimers()
+    }
+  })
 })

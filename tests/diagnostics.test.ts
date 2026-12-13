@@ -1,7 +1,12 @@
 import { afterEach, expect, onTestFinished, test, vi } from 'vitest'
 import type { MainDiagnosticEvent, RendererDiagnosticEvent } from '../src'
 import { createScopedStore, createStore } from '../src/main'
-import { configureRenderer, resetRendererConfig } from '../src/renderer'
+import {
+  type Transport,
+  configureRenderer,
+  createStore as createRendererStore,
+  resetRendererConfig,
+} from '../src/renderer'
 import { type CreateTestRuntimeOptions, createTestRuntime } from '../src/testing'
 
 afterEach(() => {
@@ -169,5 +174,87 @@ test('disabled diagnostics do not read the performance clock', async () => {
     expect(clock).not.toHaveBeenCalled()
   } finally {
     clock.mockRestore()
+  }
+})
+
+test('toggling diagnostics preserves active default-transport stores when transport is unchanged', async () => {
+  const host = createStore('diag-preserve', {
+    autoRegister: false,
+    state: { count: 0 },
+    actions: (set, get) => ({
+      increment() {
+        set({ count: get().count + 1 })
+        return get().count
+      },
+    }),
+  })
+  const env = createTestRuntime({ stores: [host] })
+  const baseTransport = env.createTransport()
+  const requestTypes: string[] = []
+  const transport: Transport = {
+    request(request) {
+      requestTypes.push((request as { type: string }).type)
+      return baseTransport.request(request)
+    },
+    listen: (listener) => baseTransport.listen(listener),
+  }
+  const renderer: RendererDiagnosticEvent[] = []
+  configureRenderer({ transport })
+  const client = createRendererStore<typeof host>('diag-preserve')
+  try {
+    const phases: string[] = []
+    client.subscribeStatus((status) => phases.push(status.phase))
+    await client.ready()
+    await client.actions.increment()
+    expect(client.getState()?.count).toBe(1)
+
+    // Keeping the same transport while enabling and disabling diagnostics must not tear down the mirror.
+    configureRenderer({ transport, diagnostics: (event) => renderer.push(event) })
+    await client.actions.increment()
+    expect(client.getState()?.count).toBe(2)
+    expect(phases).toEqual(['ready', 'ready', 'ready'])
+    expect(requestTypes.filter((type) => type !== 'ACTION')).toEqual(['SUBSCRIBE'])
+    expect(renderer.some((event) => event.type === 'commit:applied')).toBe(true)
+
+    const countBeforeDisable = renderer.length
+    configureRenderer({ transport })
+    await client.actions.increment()
+    expect(client.getState()?.count).toBe(3)
+    expect(phases).toEqual(['ready', 'ready', 'ready', 'ready'])
+    expect(requestTypes.filter((type) => type !== 'ACTION')).toEqual(['SUBSCRIBE'])
+    expect(renderer).toHaveLength(countBeforeDisable)
+  } finally {
+    client.dispose()
+    resetRendererConfig()
+    env.dispose()
+    host.dispose()
+  }
+})
+
+test('reports disconnected and invalid-stream reasons when subscription handshakes fail', async () => {
+  const events: RendererDiagnosticEvent[] = []
+  configureRenderer({ diagnostics: (event) => events.push(event) })
+  const disconnectedTransport: Transport = {
+    request: () => Promise.reject(new Error('ipc down')),
+    listen: () => () => {},
+  }
+  const invalidReplyTransport: Transport = {
+    request: () => Promise.resolve('not-an-object'),
+    listen: () => () => {},
+  }
+  const a = createRendererStore('fail-a', { transport: disconnectedTransport })
+  const b = createRendererStore('fail-b', { transport: invalidReplyTransport })
+  try {
+    await expect(a.ready()).rejects.toMatchObject({ code: 'TRANSPORT_DISCONNECTED' })
+    await expect(b.ready()).rejects.toMatchObject({ code: 'INVALID_MESSAGE' })
+    await Promise.resolve()
+    expect(events).toEqual([
+      { type: 'sync:stale', revision: 0, reason: 'disconnected' },
+      { type: 'sync:stale', revision: 0, reason: 'invalid-stream' },
+    ])
+  } finally {
+    a.dispose()
+    b.dispose()
+    resetRendererConfig()
   }
 })

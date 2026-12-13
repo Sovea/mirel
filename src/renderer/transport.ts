@@ -150,26 +150,36 @@ let defaultConfigGeneration = 0
 let cachedDefaultTransport: Transport | undefined
 let cachedDefaultTransportGeneration = -1
 
+function hasTransportChanged(prev: ConfigureRendererOptions, next: ConfigureRendererOptions): boolean {
+  return prev.transport !== next.transport || prev.bridge !== next.bridge || prev.namespace !== next.namespace
+}
+
 /**
  * Configures global defaults for renderer stores created without explicit transport options.
  * Ideal for wiring an embedded preload bridge (`configureRenderer({ bridge: () => window.api.mirel })`)
  * or injecting an in-memory test transport (`configureRenderer({ transport: env.createTransport() })`).
  */
 export function configureRenderer(options: ConfigureRendererOptions): void {
+  const previous = defaultConfig
   defaultConfig = { ...options, diagnostics: createDiagnostics(options.diagnostics) }
-  defaultConfigGeneration += 1
-  cachedDefaultTransport = undefined
-  cachedDefaultTransportGeneration = -1
+  if (hasTransportChanged(previous, defaultConfig)) {
+    defaultConfigGeneration += 1
+    cachedDefaultTransport = undefined
+    cachedDefaultTransportGeneration = -1
+  }
 }
 
 /**
  * Resets global renderer configuration back to its default state.
  */
 export function resetRendererConfig(): void {
+  const previous = defaultConfig
   defaultConfig = {}
-  defaultConfigGeneration += 1
-  cachedDefaultTransport = undefined
-  cachedDefaultTransportGeneration = -1
+  if (hasTransportChanged(previous, defaultConfig)) {
+    defaultConfigGeneration += 1
+    cachedDefaultTransport = undefined
+    cachedDefaultTransportGeneration = -1
+  }
 }
 
 export function getDefaultConfigGeneration(): number {

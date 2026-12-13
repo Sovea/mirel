@@ -658,10 +658,22 @@ describe('snapshot and revision deadlines', () => {
     expect(await first).toBe(1)
     await vi.advanceTimersByTimeAsync(49)
     expect(transport.lastSubscription.type).toBe('SUBSCRIBE')
-    await vi.advanceTimersByTimeAsync(250)
+    // Second action was observed at t=200ms, so its 250ms grace window expires at t=450ms (not t=500ms).
+    await vi.advanceTimersByTimeAsync(199)
+    expect(transport.lastSubscription.type).toBe('SUBSCRIBE')
+    await vi.advanceTimersByTimeAsync(1)
     expect(transport.lastSubscription.type).toBe('RESYNC')
     transport.emit(snapshot(transport.lastSubscription, 'fresh', 2, { count: 2, unrelated: 0 }))
     expect(await second).toBe(2)
+    store.dispose()
+  })
+
+  test('rejects timeoutMs exceeding 32-bit timer bounds', async () => {
+    const { store, transport } = start()
+    transport.emit(snapshot(transport.lastSubscription))
+    await expect(store.invoke('increment', [1], { timeoutMs: 2_147_483_648 })).rejects.toMatchObject({
+      code: 'INVALID_ACTION',
+    })
     store.dispose()
   })
 
