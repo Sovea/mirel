@@ -17,28 +17,38 @@ async function waitFor(win, condition) {
 async function test() {
   const windows = BrowserWindow.getAllWindows()
   assert.equal(windows.length, 2)
-  for (const win of windows) {
-    await waitFor(win, "document.querySelector('header span')?.textContent === 'Revision 0'")
-  }
-  const [a, b] = windows
-  const button = "document.querySelector('footer button')"
-  await run(a, `${button}.click()`)
-  await waitFor(a, `${button}.textContent === 'Cancel import'`)
-  assert.equal(await run(b, `${button}.textContent`), 'Import task (3s)')
-  await run(a, `${button}.click()`)
-  await waitFor(a, `${button}.textContent === 'Import task (3s)'`)
+  const canvas = windows.find((win) => win.webContents.getURL().endsWith('#canvas'))
+  const inspector = windows.find((win) => win.webContents.getURL().endsWith('#inspector'))
+  assert.ok(canvas && inspector)
 
-  await run(a, `${button}.click()`)
-  await waitFor(a, `${button}.textContent === 'Cancel import'`)
-  await waitFor(a, `${button}.textContent === 'Import task (3s)'`)
-  for (const win of windows) {
-    await waitFor(win, "document.querySelector('label')?.textContent === 'Review imported notes'")
-    assert.equal(await run(win, "document.querySelectorAll('label').length"), 1)
-    assert.equal(await run(win, "document.querySelector('header span').textContent"), 'Revision 1')
+  for (const win of [canvas, inspector]) {
+    await waitFor(win, "document.querySelector('.rev-pill')?.textContent === 'Rev 0'")
   }
-  await run(b, "document.querySelector('label input').click()")
-  await waitFor(a, "document.querySelector('label input').checked")
-  console.log('Two windows passed cancellation, retry and synchronization.')
+
+  // Switch preset in Inspector -> Canvas reflects Mist immediately at Rev 1.
+  await run(inspector, "document.querySelectorAll('.segmented-option')[1].click()")
+  await waitFor(canvas, "document.querySelector('.preview-stage')?.classList.contains('preset-mist')")
+  await waitFor(canvas, "document.querySelector('.rev-pill')?.textContent === 'Rev 1'")
+
+  // Toggle grid in Inspector -> Canvas grid turns on at Rev 2.
+  await run(inspector, "document.querySelector('.apple-switch').click()")
+  await waitFor(canvas, "document.querySelector('.preview-stage')?.classList.contains('has-grid')")
+  await waitFor(canvas, "document.querySelector('.rev-pill')?.textContent === 'Rev 2'")
+
+  // Start cancellable export in Inspector, then cancel before completion.
+  const exportBtn = "document.querySelector('.btn-export')"
+  await run(inspector, `${exportBtn}.click()`)
+  await waitFor(inspector, `${exportBtn}.textContent === 'Cancel export'`)
+  await run(inspector, `${exportBtn}.click()`)
+  await waitFor(inspector, `${exportBtn}.textContent === 'Export snapshot'`)
+  assert.equal(await run(canvas, "document.querySelector('.export-badge')"), null)
+
+  // Retry export and let it complete -> Canvas shows Exported 1 at Rev 3.
+  await run(inspector, `${exportBtn}.click()`)
+  await waitFor(canvas, "document.querySelector('.export-badge')?.textContent === 'Exported 1'")
+  await waitFor(canvas, "document.querySelector('.rev-pill')?.textContent === 'Rev 3'")
+
+  console.log('Canvas and Inspector passed live sync, cancellation, and retry.')
 }
 
 app

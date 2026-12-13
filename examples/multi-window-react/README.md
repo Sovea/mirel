@@ -1,6 +1,6 @@
-# Share tasks between two Electron windows
+# Sync a Canvas window and floating Inspector in Electron
 
-![Adding a task in one window and completing it in the other](sync.gif)
+![Adjusting lighting, exposure, and grid in the floating Inspector updates the Canvas window live.](sync.gif)
 
 ## Run the example
 
@@ -18,24 +18,29 @@ pnpm start
 
 ## Try it
 
-1. Type a task in Window A. The draft stays in A. Press Enter to add it to
-   both windows. Both revision numbers advance by one.
-2. Check the task in B. A shows the same completed task.
-3. Click **Import task** in A, then **Cancel import** before three seconds
-   pass. Only A shows the cancel button. No task is added.
-4. Import again and let it finish. Both windows show **Review imported notes**.
+1. Switch the lighting preset (`Daylight`, `Mist`, `Dusk`), drag the **Exposure**
+   slider, or toggle **Alignment grid** in the **Inspector** window. **Canvas**
+   updates continuously and both revision badges stay in lockstep.
+2. Type a new title in **Canvas**. The draft stays strictly local while you type
+   and synchronizes to Main when you click **Apply**.
+3. Click **Export snapshot** in **Inspector**, then click **Cancel export**
+   before it finishes. Only **Inspector** shows the in-progress state, and Main
+   aborts the pending action without changing shared state.
+4. Click **Export snapshot** again and let it finish. **Canvas** displays the
+   updated export count.
 
-Run `pnpm test` in this directory to exercise cancellation, retry and
-synchronization in two real windows.
+Run `pnpm test` in this directory to verify live sync, cancellation, and retry
+across two real Electron windows.
 
 ## Follow an update
 
-- [Main](src/main.ts) owns the list and authorizes the two local pages.
-  The import passes the action's signal to a timer and writes only on success.
-- [Preload](src/preload.ts) exposes the bridge to each isolated window.
-- [React](src/renderer.tsx) reads the list and revision locally. Each window
-  owns its input and pending request. The store type comes from Main via
-  `import type`.
+- [Main](src/main.ts) owns the shared studio state and authorizes the two local
+  window URLs. `exportSnapshot` forwards `getActionContext().signal` to its
+  async work and commits only on completion.
+- [Preload](src/preload.ts) exposes the fixed Mirel bridge to each sandboxed
+  window.
+- [React](src/renderer.tsx) renders two distinct window roles (`#canvas` and
+  `#inspector`) from the same typed store via `import type`.
 
 See [actions and cancellation](../../docs/actions.md) for how cancellation
 interacts with writes that already reached Main.

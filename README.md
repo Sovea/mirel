@@ -5,18 +5,25 @@
 
 **One state. Every window.**
 
-Mirel shares typed state across Electron windows. Define a store in Main.
-Each window reads a local copy and calls actions to change the shared state.
+Mirel keeps state synchronized across Electron windows without hand-rolled IPC channels or duplicate schemas. Define a store once in Main, expose a single fixed Preload bridge, and read a typed local mirror from every window.
 
-![A task added in Window A appears in both windows. Checking it in Window B updates both lists.](examples/multi-window-react/sync.gif)
+![Adjusting lighting, exposure, and grid in the floating Inspector window updates the Canvas window live while local drafts stay isolated until applied.](examples/multi-window-react/sync.gif)
 
-[Run the two-window example](examples/multi-window-react/README.md) · [Quick start](#quick-start) · [API reference](docs/api-reference.md)
+*In the [two-window studio example](examples/multi-window-react/README.md), Inspector changes sync to Canvas through Main in ~0.3–0.5 ms with ~300-byte deltas, local title drafts stay in Canvas until applied, and long exports cancel cleanly without blocking sibling windows.*
 
-- Infer action arguments, results and selectors from Main with `import type`.
-- Send changes after the initial snapshot. [Recover missing updates](docs/renderer.md#connections-and-recovery) when a revision gap or an action result reveals them.
-- Await an action in a subscribed window to read its committed changes locally.
-- Share a subscription when React and plain JavaScript use the same store and connection.
-- Give each document or workspace its own store with `createScopedStore`.
+[Run the studio example](examples/multi-window-react/README.md) · [Quick start](#quick-start) · [API reference](docs/api-reference.md)
+
+## Why Mirel
+
+Sharing state between Electron windows looks simple until the edge cases arrive: a second window opens mid-write, an action returns before its broadcast arrives, a minimized window falls behind a burst of updates, or IPC types drift across Main, Preload, and Renderer.
+
+Mirel handles those boundaries in one small engine:
+
+- **Single authoritative writer**: Main owns every mutation and assigns contiguous revisions. Renderers read local snapshots and call async actions; React hooks never expose `setState()`.
+- **Zero contract boilerplate**: Action arguments, return values, and selectors flow from Main to Renderer via TypeScript `import type`, with zero Main code bundled into Renderers.
+- **Delta sync with fail-closed recovery**: Steady updates send compact changes (`prop/set`, `array/splice`, `string/append`) squashed per batch, never full snapshots. Missing updates recover automatically or fail closed to `stale`.
+- **Built for multi-window production**: Sliding-window flow control protects Main from slow or occluded windows, per-store `batching` separates UI stores from high-frequency streams, and `createScopedStore` isolates per-document or per-tab state with idle eviction.
+- **Minimal, sandbox-safe footprint**: `@sovea/mirel` and `/renderer` have zero runtime dependencies; `/preload` ships as a self-contained CommonJS bundle exposing no `ipcRenderer` or raw channels.
 
 ## Install
 
@@ -24,8 +31,8 @@ Each window reads a local copy and calls actions to change the shared state.
 pnpm add @sovea/mirel
 ```
 
-Use Electron 28 or later. The React entry point supports React 18 and 19.
-For other frameworks, use the [renderer API](docs/renderer.md) without React.
+Requires Electron 28 or later. The React entry point supports React 18 and 19.
+For Vue, Svelte, Solid, or plain TypeScript, use the [renderer API](docs/renderer.md) directly.
 
 ## Quick start
 
@@ -34,7 +41,7 @@ React view. This example assumes both windows load trusted app content with
 context isolation enabled. [Configure access](docs/security.md) before exposing
 privileged actions or private data.
 
-### 1. Define the counter in Main
+### 1. Define the store in Main
 
 ```ts
 // main/counter.ts
@@ -51,8 +58,8 @@ export const counter = createStore('counter', {
 })
 ```
 
-Import this module once in your Main entry point before opening windows.
-The store registers automatically when the module runs.
+Import the module once in your Main entry point before creating windows.
+The store registers automatically when the module loads.
 
 ```ts
 // main/index.ts
@@ -68,11 +75,11 @@ import { exposeBridge } from '@sovea/mirel/preload'
 exposeBridge()
 ```
 
-Bundle the Preload script as CommonJS with `electron` external for sandboxed
-windows. The renderer finds the default bridge automatically.
+Bundle Preload as CommonJS with `electron` external for sandboxed windows.
+Renderers discover the default bridge automatically.
 [Already have a Preload API?](docs/getting-started.md#use-an-existing-preload-api)
 
-### 3. Render the counter in both windows
+### 3. Read and act from every window
 
 ```tsx
 // renderer/Counter.tsx
@@ -99,33 +106,27 @@ export function Counter() {
 }
 ```
 
-Click the button in either window. Both counters advance. The initial value
-is a local fallback until the first snapshot arrives. Only Main writes to the
-store, and every remote action returns a Promise.
+Click the button in either window and both counters advance together. Awaiting an action in a subscribed window resolves only after Main finishes and that window's local mirror reflects the committed revision.
 
 ## What belongs in a shared store?
 
-Share a task list, download progress or application preferences. Keep a draft
-input, hover state and the button that cancels a local request in the window
-that owns them. For a one-time request with no shared state, direct IPC may
-be enough.
+Share workspace preferences, active selections, inspector settings, task queues, or download progress. Keep form drafts, hover state, and local loading or cancel controls inside the window that owns them. For one-off queries with no shared state, direct IPC is often simpler.
 
 ## Guides
 
 | I want to… | Read |
 | --- | --- |
-| Set up Electron, Preload and TypeScript | [Getting started](docs/getting-started.md) |
+| Set up Electron, Preload, and TypeScript | [Getting started](docs/getting-started.md) |
 | Select data and handle synchronization errors | [React](docs/react.md) |
 | Subscribe without React or use a custom transport | [Renderer](docs/renderer.md) |
-| Update nested state or cancel work | [Actions and cancellation](docs/actions.md) |
-| Isolate documents or tabs | [Scoped stores](docs/scoped-stores.md) |
+| Update nested state or cancel async work | [Actions and cancellation](docs/actions.md) |
+| Isolate documents, editors, or tabs | [Scoped stores](docs/scoped-stores.md) |
 | Restrict callers and validate arguments | [Access control](docs/security.md) |
-| Test two windows in Node.js | [Testing](docs/testing.md) |
-| Choose data types and batch updates | [Serialization](docs/serialization.md) · [Performance](docs/performance.md) |
+| Test multiple windows in Node.js | [Testing](docs/testing.md) |
+| Choose data types, batching, and flow control | [Serialization](docs/serialization.md) · [Performance](docs/performance.md) |
 | Look up methods and options | [API reference](docs/api-reference.md) |
 
-For implementation details, see [architecture](docs/architecture.md) and the
-[private wire protocol](docs/wire-protocol.md).
+For internals, read [architecture](docs/architecture.md) and the [wire protocol](docs/wire-protocol.md).
 
 ## Development
 

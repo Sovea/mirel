@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -9,52 +8,60 @@ const currentDir = dirname(fileURLToPath(import.meta.url))
 const page = join(currentDir, '../index.html')
 const pageUrl = pathToFileURL(page).href
 
-interface Task {
-  id: string
-  title: string
-  done: boolean
-}
+export type StudioPreset = 'daylight' | 'mist' | 'dusk'
 
-const tasksStore = createStore('tasks', {
-  state: { items: [] as Task[] },
-  actions: (set) => {
-    function addTask(title: string) {
-      if (typeof title !== 'string' || !title.trim() || title.length > 100) {
-        throw new Error('Enter a task of 1 to 100 characters.')
-      }
-      const task = { id: randomUUID(), title: title.trim(), done: false }
-      set((draft) => {
-        draft.items.unshift(task)
-      })
-    }
-
-    return {
-      addTask,
-      toggleTask(id: string) {
-        set((draft) => {
-          const task = draft.items.find((item) => item.id === id)
-          if (task) task.done = !task.done
-        })
-      },
-      async importTask() {
-        // Simulate cancellable work. Only the completed import changes shared state.
-        await delay(3000, undefined, { signal: getActionContext().signal })
-        addTask('Review imported notes')
-      },
-    }
+const studioStore = createStore('studio', {
+  state: {
+    title: 'Untitled Study',
+    preset: 'daylight' as StudioPreset,
+    exposure: 0.15,
+    showGrid: false,
+    exportCount: 0,
   },
+  actions: (set, get) => ({
+    setPreset(preset: StudioPreset) {
+      if (preset !== 'daylight' && preset !== 'mist' && preset !== 'dusk') {
+        throw new Error('Preset must be daylight, mist, or dusk.')
+      }
+      set({ preset })
+    },
+    setExposure(exposure: number) {
+      if (typeof exposure !== 'number' || !Number.isFinite(exposure)) {
+        throw new Error('Exposure must be a finite number.')
+      }
+      const clamped = Math.round(Math.min(1, Math.max(-1, exposure)) * 20) / 20
+      set({ exposure: clamped })
+    },
+    toggleGrid() {
+      set({ showGrid: !get().showGrid })
+    },
+    setTitle(title: string) {
+      const trimmed = typeof title === 'string' ? title.trim() : ''
+      if (!trimmed || trimmed.length > 48) {
+        throw new Error('Enter a title of 1 to 48 characters.')
+      }
+      set({ title: trimmed })
+    },
+    async exportSnapshot() {
+      // Simulate cancellable work in Main. Shared state advances only if it completes.
+      await delay(2200, undefined, { signal: getActionContext().signal })
+      set({ exportCount: get().exportCount + 1 })
+      return get().exportCount
+    },
+  }),
 })
 
-export type TasksStore = typeof tasksStore
+export type StudioStore = typeof studioStore
 
-function createWindow(label: 'A' | 'B', x: number) {
+function createWindow(role: 'canvas' | 'inspector', x: number, y: number, width: number, height: number) {
   const win = new BrowserWindow({
-    width: 424,
-    height: 376,
+    width,
+    height,
     useContentSize: true,
     autoHideMenuBar: true,
     x,
-    y: 100,
+    y,
+    backgroundColor: role === 'canvas' ? '#ffffff' : '#f5f6f9',
     webPreferences: {
       preload: join(currentDir, 'preload.cjs'),
       contextIsolation: true,
@@ -62,16 +69,16 @@ function createWindow(label: 'A' | 'B', x: number) {
       sandbox: true,
     },
   })
-  void win.loadFile(page, { hash: label })
+  void win.loadFile(page, { hash: role })
 }
 
 app.whenReady().then(() => {
   const runtime = configureMain({
-    authorize: ({ url }) => url === `${pageUrl}#A` || url === `${pageUrl}#B`,
+    authorize: ({ url }) => url === `${pageUrl}#canvas` || url === `${pageUrl}#inspector`,
   })
 
-  createWindow('A', 80)
-  createWindow('B', 528)
+  createWindow('canvas', 80, 100, 464, 396)
+  createWindow('inspector', 568, 120, 296, 360)
   app.on('will-quit', () => runtime.dispose())
 })
 
