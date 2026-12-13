@@ -18,6 +18,7 @@ The root exports the `MirelError` class at runtime. Inspect `error.code`,
 | `StoreName`, `StoreState`, `StoreActions` and their `ScopedStore` equivalents | Extract names, state and actions from store types |
 | `ActionMap`, `ActionArgs`, `ActionResult`, `BoundActions` | Handler signatures, arguments, awaited results and Promise-based calls |
 | `MirelBridge`, `MirelErrorCode`, `SerializedMirelError` | Bridge and error types |
+| `MainDiagnosticEvent`, `RendererDiagnosticEvent` | Local [diagnostics](performance.md#observe-synchronization) discriminated by `event.type` |
 
 ## Main · `@sovea/mirel/main`
 
@@ -59,6 +60,7 @@ endpoint can have only one active runtime per namespace.
 | `authorize` | Synchronous or async [access policy](security.md) |
 | `batching` | `'microtask'` by default, or `{ intervalMs }` from 0 to 2,147,483,397 ms, leaving room for the recovery timer |
 | `onError` | Receives a `MirelRuntimeErrorEvent` for request, send or action errors |
+| `diagnostics` | Receives a `MainDiagnosticEvent` for subscriptions, snapshot sends, batch flushes and renderer-initiated actions |
 | `ipcMain` | Injected IPC implementation, usually supplied by Electron |
 
 Both factories return a `MirelRuntime` with `register(store)` (returns a disposer),
@@ -107,7 +109,9 @@ fallback factory or object and optional `idleReleaseMs`. The pool provides
 `get(id)`, `has(id)`, `keys()`, `release(id)` and `dispose()`.
 
 `configureRenderer(options)` sets defaults for `bridge`, `transport`,
-`namespace` and `onListenerError`. `resetRendererConfig()` clears them.
+`namespace` and `onListenerError`. Its optional `diagnostics` callback receives
+`RendererDiagnosticEvent` measurements across the renderer, including handles
+with explicit transports. `resetRendererConfig()` clears the configuration.
 `createBridgeTransport({ bridge?, namespace?, key? })` creates a lazy Transport.
 
 ## React · `@sovea/mirel/react`

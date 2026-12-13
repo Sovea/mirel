@@ -1,3 +1,4 @@
+import { type RendererDiagnosticEvent, createDiagnostics } from '../internal/diagnostics'
 import { MirelError } from '../internal/errors'
 import {
   type BridgeApi,
@@ -50,6 +51,8 @@ export interface ConfigureRendererOptions {
   readonly namespace?: string
   /** Default diagnostic callback invoked if a local state/status subscriber throws. */
   readonly onListenerError?: (error: unknown) => void
+  /** Observe local measurements for all Mirrors and actions, including explicit transports. */
+  readonly diagnostics?: (event: RendererDiagnosticEvent) => void
 }
 
 type MessageListener = (message: unknown) => void
@@ -153,7 +156,7 @@ let cachedDefaultTransportGeneration = -1
  * or injecting an in-memory test transport (`configureRenderer({ transport: env.createTransport() })`).
  */
 export function configureRenderer(options: ConfigureRendererOptions): void {
-  defaultConfig = { ...options }
+  defaultConfig = { ...options, diagnostics: createDiagnostics(options.diagnostics) }
   defaultConfigGeneration += 1
   cachedDefaultTransport = undefined
   cachedDefaultTransportGeneration = -1
@@ -175,6 +178,10 @@ export function getDefaultConfigGeneration(): number {
 
 export function getDefaultOnListenerError(): ((error: unknown) => void) | undefined {
   return defaultConfig.onListenerError
+}
+
+export function getRendererDiagnostics() {
+  return defaultConfig.diagnostics
 }
 
 export function resolveDefaultTransport(): Transport {

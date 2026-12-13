@@ -27,6 +27,70 @@ A selector can avoid rendering a component. It does not reduce the data
 sent to a subscribed store. Multiple handles on one connection can share
 a snapshot and stream. Separate windows each receive their own messages.
 
+## Observe synchronization
+
+Enable diagnostics in either process. Add the callback to your existing
+configuration at startup. Each call to `configureRenderer` replaces the
+previous configuration.
+
+```ts
+// main/diagnostics.ts
+import { configureMain } from '@sovea/mirel/main'
+
+configureMain({
+  diagnostics(event) {
+    if (event.type === 'commit:flush') {
+      console.log(event.commits, event.messages, event.changes)
+    }
+  },
+})
+```
+
+```ts
+// renderer/diagnostics.ts
+import { configureRenderer } from '@sovea/mirel/renderer'
+
+configureRenderer({
+  diagnostics(event) {
+    if (event.type === 'action:result' || event.type === 'action:barrier') {
+      console.log(event.type, event.outcome, event.durationMs)
+    }
+  },
+})
+```
+
+If `action:result` is slow, check queueing, authorization, IPC and handler
+time. If `action:barrier` is slow, check the batching interval and recovery
+events. A handler can write and then throw. Its result is `error` and the
+barrier can still be `reached`. A timeout or cancellation ends the current
+wait. A disconnect can end it as `interrupted`.
+
+| Main event | What it measures |
+| --- | --- |
+| `subscription:open`, `subscription:close` | Active subscription count for this runtime after the change. Replacing a stream during resync preserves the subscription. |
+| `snapshot:sent` | Local clone and send time and the revision sent. |
+| `commit:flush` | Logical commits before batching, successful messages, changes summed across those messages and time spent flushing. Two windows receiving one change each count as two changes. |
+| `action:completed` | Main execution time and outcome for a renderer call after authorization. |
+
+| Renderer event | What it measures |
+| --- | --- |
+| `snapshot:applied` | Local validation and application time, including buffered commits. `recovery` marks a resync snapshot. |
+| `commit:applied` | Local application time and revision advance per shared Mirror. Duplicate deliveries are skipped. |
+| `action:result` | Time waiting for a result, including queueing while the Mirror initializes. |
+| `action:barrier` | Time from a valid result to local visibility or interruption. One-shot calls skip this wait. |
+| `sync:gap` | Expected and received base revisions. |
+| `sync:recovery`, `sync:stale` | Reason and local revision when recovery starts or synchronization fails. |
+
+Durations use each process's local clock. Events omit store and action names,
+identifiers, URLs, state, arguments, results and error text. They support
+aggregate measurements. Concurrent events have no cross-process correlation
+ID. Use `onError` or `onListenerError` for application errors.
+
+Diagnostics are off by default. When enabled, callbacks run in a microtask
+after the current synchronous work. Mirel ignores callback exceptions and
+rejected promises. Keep callbacks short, since they share the event loop
+with the application. Diagnostics add no IPC messages or payload serialization.
+
 ## Interpret the measurements
 
 The [Linux measurements](../benchmarks/results/2026-12-12-linux.md) include

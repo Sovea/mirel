@@ -1,3 +1,4 @@
+import type { RendererDiagnosticEvent } from '../internal/diagnostics'
 import {
   MirelError,
   type SerializedMirelError,
@@ -31,6 +32,7 @@ import {
   createBridgeTransport,
   getDefaultConfigGeneration,
   getDefaultOnListenerError,
+  getRendererDiagnostics,
   resolveConnection,
   resolveDefaultTransport,
 } from './transport'
@@ -135,6 +137,29 @@ interface PendingAction {
   settled: boolean
   transport?: Transport
   response?: ActionResultMessage
+  timing?: {
+    readonly report: (event: RendererDiagnosticEvent) => void
+    started: number
+  }
+}
+
+// The first wait ends with a result. Only subscribed calls enter a second wait for visibility.
+function finishWait(action: PendingAction, outcome: 'reached' | 'aborted' | 'timeout' | 'interrupted') {
+  const timing = action.timing
+  if (!timing || timing.report !== getRendererDiagnostics()) return
+  // A failed handler can reach its barrier before the action Promise rejects.
+  action.timing = undefined
+  const durationMs = performance.now() - timing.started
+  if (action.response) {
+    timing.report({
+      type: 'action:barrier',
+      outcome,
+      targetRevision: action.response.visibleThroughRevision,
+      durationMs,
+    })
+  } else if (outcome !== 'reached') {
+    timing.report({ type: 'action:result', outcome, durationMs })
+  }
 }
 
 type StateListener<State> = (state: State, previousState: State) => void
@@ -322,9 +347,12 @@ export class RendererStore<
         release,
         settled: false,
       }
+      const report = getRendererDiagnostics()
+      if (report) pending.timing = { report, started: performance.now() }
 
       const cancelPending = (cancelError: MirelError) => {
         if (pending.settled) return
+        finishWait(pending, cancelError.code === 'TIMEOUT' ? 'timeout' : 'aborted')
         pending.settled = true
         pending.cleanup()
 
@@ -496,9 +524,23 @@ export class RendererStore<
         if (isRequestFailure(response)) throw deserializeError(response.error)
         throw new MirelError('INVALID_MESSAGE', `Invalid action response for "${action.action}".`)
       }
+      const timing = action.timing
+      if (timing && timing.report === getRendererDiagnostics()) {
+        const now = performance.now()
+        timing.report({
+          type: 'action:result',
+          outcome: response.ok ? 'success' : 'error',
+          durationMs: now - timing.started,
+        })
+        if (action.release) timing.started = now
+        else action.timing = undefined
+      }
       action.response = response
       if (action.release && this.#mirror && this.#mirror.hostEpoch !== response.hostEpoch) {
-        this.#mirror.resync(new MirelError('SYNC_FAILED', 'Action result belongs to a different host epoch.'))
+        this.#mirror.resync(
+          new MirelError('SYNC_FAILED', 'Action result belongs to a different host epoch.'),
+          'host-change',
+        )
         return
       }
       this.#settleResponse(action)
@@ -506,7 +548,7 @@ export class RendererStore<
       if (action.settled) return
       this.#inFlightActions.delete(action)
       this.#rejectPending(action, error)
-      if (action.release && isTransportError(error)) this.#mirror?.fail(error)
+      if (action.release && isTransportError(error)) this.#mirror?.fail(error, 'disconnected')
       this.#notifyIdleIfUnused()
     }
   }
@@ -534,6 +576,7 @@ export class RendererStore<
       }
     }
     this.#inFlightActions.delete(action)
+    finishWait(action, 'reached')
     if (response.ok) {
       try {
         this.#resolvePending(action, cloneSyncTree(response.result, `${this.name}.${action.action}.result`))
@@ -566,6 +609,7 @@ export class RendererStore<
 
   #rejectPending(action: PendingAction, error: unknown): void {
     if (action.settled) return
+    finishWait(action, 'interrupted')
     action.settled = true
     action.cleanup()
     action.release?.()

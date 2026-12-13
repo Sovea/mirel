@@ -4,6 +4,7 @@ const { configureMain, createScopedStore, createStore, getActionContext } = requ
 
 let waitStartedCount = 0
 let waitAbortedCount = 0
+const benchmark = process.env.MIREL_BENCH === '1'
 
 const host = createStore('e2e-store', {
   state: {
@@ -76,9 +77,15 @@ createScopedStore('e2e-doc', {
 app.whenReady().then(run).catch(fail)
 
 async function run() {
+  let messages = 0
   // Upgrades any auto-booted default runtime cleanly inside app.whenReady().
   const runtime = configureMain({
     authorize: (context) => context.action !== 'denied',
+    diagnostics: benchmark
+      ? undefined
+      : (event) => {
+          if (event.type === 'commit:flush') messages += event.messages
+        },
   })
   const first = createWindow()
   const second = createWindow()
@@ -93,7 +100,7 @@ async function run() {
   ])
 
   await execute(first, 'verifySharing()')
-  if (process.env.MIREL_BENCH === '1') {
+  if (benchmark) {
     await execute(first, 'measureActions(20)')
     const samples = await execute(first, 'measureActions(200)')
     await waitUntil(async () => (await execute(second, 'getSnapshot()')).revision === host.revision)
@@ -126,6 +133,8 @@ async function run() {
       b.phase === 'ready'
     )
   })
+
+  assert(messages === 2, 'expected one reported commit message per window')
 
   // Selector precision: mutating unrelated field must not re-render count, phase, or shallow components.
   const beforeOther = await execute(first, 'getSnapshot()')
@@ -227,7 +236,7 @@ function createWindow() {
 }
 
 function load(window) {
-  return window.loadFile(join(__dirname, 'renderer.html'))
+  return window.loadFile(join(__dirname, 'renderer.html'), { hash: benchmark ? '' : 'diagnostics' })
 }
 
 function execute(window, expression) {

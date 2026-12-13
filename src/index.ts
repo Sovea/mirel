@@ -1,3 +1,4 @@
+export type { MainDiagnosticEvent, RendererDiagnosticEvent } from './internal/diagnostics'
 export {
   MirelError,
   type SerializedMirelError,

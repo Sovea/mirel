@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module'
 import type { IpcMainInvokeEvent, WebContents, WebFrameMain } from 'electron'
 import { squashCommitBatch } from '../internal/changes'
+import { type MainDiagnosticEvent, createDiagnostics } from '../internal/diagnostics'
 import { MirelError, type SerializedMirelError, serializeError } from '../internal/errors'
 import {
   type ActionRequest,
@@ -85,6 +86,8 @@ export interface CreateRuntimeOptions {
   readonly namespace?: string
   /** Optional `ipcMain` implementation (defaults to Electron's `ipcMain`). */
   readonly ipcMain?: IpcMainLike
+  /** Opt in to local, metadata-only synchronization measurements. */
+  readonly diagnostics?: (event: MainDiagnosticEvent) => void
   /** Optional diagnostic callback invoked on IPC send or boundary failures. */
   readonly onError?: (event: MirelRuntimeErrorEvent) => void
 }
@@ -253,6 +256,7 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
   const reqChannel = requestChannel(namespace)
   const msgChannel = messageChannel(namespace)
   const ipc = options.ipcMain ?? resolveDefaultIpcMain()
+  const diagnostics = createDiagnostics(options.diagnostics)
 
   let ipcChannels = activeChannelsByIpc.get(ipc)
   if (ipcChannels?.has(reqChannel)) {
@@ -554,6 +558,8 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
   ): Promise<ActionResultMessage | { readonly ok: false; readonly error: SerializedMirelError }> {
     const { store } = entry
     entry.activeActionCount += 1
+    const started = diagnostics ? performance.now() : 0
+    let succeeded = false
     try {
       // request.args was already validated by parseRequest() at the IPC boundary.
       const result = await guard(
@@ -578,6 +584,7 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
           ),
         }
       }
+      succeeded = true
       return {
         type: 'ACTION_RESULT',
         protocolVersion: PROTOCOL_VERSION,
@@ -620,6 +627,12 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
         error: boundaryError(normalized, 'ACTION_FAILED'),
       }
     } finally {
+      diagnostics?.({
+        type: 'action:completed',
+        outcome: succeeded ? 'success' : signal.aborted ? 'aborted' : 'error',
+        revision: store.revision,
+        durationMs: performance.now() - started,
+      })
       entry.activeActionCount = Math.max(0, entry.activeActionCount - 1)
       if (
         !disposed &&
@@ -665,7 +678,9 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
     entry.subscribers.add(subscriber)
     subscribers.set(key, subscriber)
     if (previous) removeSubscriber(previous)
+    else diagnostics?.({ type: 'subscription:open', subscribers: subscribers.size })
     try {
+      const started = diagnostics ? performance.now() : 0
       const state = cloneSyncTree(store.getState(), `${store.name}.snapshot`) as SyncRecord
       const sent = send(subscriber, {
         type: 'SNAPSHOT',
@@ -681,6 +696,11 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
         state,
       })
       if (!sent) throw new MirelError('TRANSPORT_DISCONNECTED', 'The subscribing WebContents is unavailable.')
+      diagnostics?.({
+        type: 'snapshot:sent',
+        revision: subscriber.snapshotRevision,
+        durationMs: performance.now() - started,
+      })
     } catch (error) {
       removeSubscriber(subscriber)
       throw error
@@ -718,6 +738,9 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
         entry.queuedCommits.length = 0
         return
       }
+      const started = diagnostics ? performance.now() : 0
+      let messages = 0
+      let changes = 0
       const rawCommits = entry.queuedCommits.splice(0)
       const firstBaseRevision = rawCommits[0]!.baseRevision
       const lastRevision = rawCommits[rawCommits.length - 1]!.revision
@@ -740,7 +763,7 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
           payloadCommits = squashCommitBatch(rawCommits.slice(startIndex))
         }
 
-        send(subscriber, {
+        const sent = send(subscriber, {
           type: 'COMMITS',
           protocolVersion: PROTOCOL_VERSION,
           contractVersion,
@@ -749,7 +772,19 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
           streamId: subscriber.streamId,
           commits: payloadCommits,
         })
+        if (diagnostics && sent) {
+          messages++
+          for (const commit of payloadCommits) changes += commit.changes.length
+        }
       }
+      diagnostics?.({
+        type: 'commit:flush',
+        revision: lastRevision,
+        commits: rawCommits.length,
+        messages,
+        changes,
+        durationMs: performance.now() - started,
+      })
     }
 
     if (batchIntervalMs !== undefined) {
@@ -861,7 +896,10 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
   function removeSubscriber(subscriber: Subscriber): void {
     if (!subscriber.active) return
     subscriber.active = false
-    if (subscribers.get(subscriber.key) === subscriber) subscribers.delete(subscriber.key)
+    if (subscribers.get(subscriber.key) === subscriber) {
+      subscribers.delete(subscriber.key)
+      diagnostics?.({ type: 'subscription:close', subscribers: subscribers.size })
+    }
     const id = subscriber.sender.id
     const group = bySender.get(id)
     group?.delete(subscriber)
@@ -886,10 +924,8 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
     )
     for (const subscriber of [...subscribers.values()]) {
       sendStreamClosed(subscriber, closedError)
-      subscriber.active = false
+      removeSubscriber(subscriber)
     }
-    subscribers.clear()
-    bySender.clear()
 
     activeChannelsByIpc.get(ipc)?.delete(reqChannel)
     ipc.removeHandler(reqChannel)

@@ -12,6 +12,7 @@ All notable changes to `@sovea/mirel` are documented here.
 - Read-only renderer stores with shared subscriptions, revision tracking, snapshot recovery and cancellable actions.
 - Automatic subscription IDs that isolate independent connections in the same window.
 - Shared recovery for missing commits after action results, with bounded snapshot waits and no automatic write retries.
+- Opt-in Main and Renderer diagnostics for subscriptions, batching, action waits and recovery.
 - React selectors and status hooks built on `useSyncExternalStore`.
 - In-memory integration tests via `createTestRuntime()`.
 - Batched commits with compact string appends and array splices.

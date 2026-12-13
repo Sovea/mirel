@@ -1,4 +1,5 @@
 import { type WireChange, applyWireChangeGroups } from '../internal/changes'
+import type { RendererDiagnosticEvent } from '../internal/diagnostics'
 import { MirelError, deserializeError, isSerializedMirelError } from '../internal/errors'
 import {
   COMMIT_GRACE_MS,
@@ -15,13 +16,15 @@ import {
 import { cloneSyncTree, isPlainObject } from '../internal/sync-value'
 import { Listeners } from './listeners'
 import type { MirelStatus, MirrorPhase } from './store'
-import { type Transport, listenTransportForStore } from './transport'
+import { type Transport, getRendererDiagnostics, listenTransportForStore } from './transport'
 
 // Authorization may still be running until Main acknowledges the request.
 const REQUEST_TIMEOUT_MS = 30_000
 const SNAPSHOT_TIMEOUT_MS = 5_000
 
 type Observer = (mirror: Mirror) => void
+type RecoveryReason = Extract<RendererDiagnosticEvent, { type: 'sync:recovery' }>['reason']
+type StaleReason = Extract<RendererDiagnosticEvent, { type: 'sync:stale' }>['reason']
 const registry = new WeakMap<Transport, Map<string, Mirror>>()
 
 /** Only demanded mirrors live in the registry. Individual stores own their fallback and actions. */
@@ -118,6 +121,7 @@ export class Mirror {
             revision: this.#revision,
             target,
           }),
+          'revision-timeout',
         )
       } else if (this.#revision < this.#knownRevision) {
         this.expectRevision(this.#knownRevision)
@@ -135,21 +139,23 @@ export class Mirror {
             new MirelError('SYNC_FAILED', 'No response to the snapshot request.', {
               reason: 'request-timeout',
             }),
+            'request-timeout',
           )
           return
         }
         const error = new MirelError('SYNC_FAILED', 'The acknowledged snapshot did not arrive.', {
           reason: 'snapshot-timeout',
         })
-        if (this.#phase === 'resyncing') this.fail(error)
-        else this.resync(error)
+        if (this.#phase === 'resyncing') this.fail(error, 'snapshot-timeout')
+        else this.resync(error, 'snapshot-timeout')
       },
       acknowledged ? SNAPSHOT_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
     )
   }
 
-  #open(error?: MirelError) {
+  #open(error?: MirelError, reason: RecoveryReason = 'invalid-stream') {
     if (this.#closed || this.#phase === 'resyncing') return
+    if (error) getRendererDiagnostics()?.({ type: 'sync:recovery', revision: this.#revision, reason })
     const requestId = createId()
     const hostEpoch = this.#hostEpoch
     const streamId = this.#streamId
@@ -205,12 +211,14 @@ export class Mirror {
     }
   }
 
-  resync(error: unknown = new MirelError('SYNC_FAILED', 'Resync requested.')) {
-    this.#open(toMirelError(error, 'SYNC_FAILED'))
+  resync(error?: unknown, reason: RecoveryReason = 'invalid-stream') {
+    if (error === undefined) this.#open(new MirelError('SYNC_FAILED', 'Resync requested.'), 'manual')
+    else this.#open(toMirelError(error, 'SYNC_FAILED'), reason)
   }
 
-  fail(error: MirelError, notifyMain = true) {
+  fail(error: MirelError, reason: StaleReason = 'request-failed', notifyMain = true) {
     if (this.#closed) return
+    getRendererDiagnostics()?.({ type: 'sync:stale', revision: this.#revision, reason })
     this.#close(notifyMain)
     this.#publish('stale', error)
     this.#observers.clear()
@@ -269,12 +277,14 @@ export class Mirror {
     const error = isSerializedMirelError(message.error)
       ? deserializeError(message.error)
       : new MirelError('TRANSPORT_DISCONNECTED', `Stream for "${this.name}" was closed by Main.`)
-    this.fail(error, false)
+    this.fail(error, 'disconnected', false)
   }
 
   #handleSnapshot(message: SnapshotMessage): void {
     const pending = this.#pendingSnapshot
     if (!pending || message.requestId !== pending.requestId) return
+    const diagnostics = getRendererDiagnostics()
+    const started = diagnostics ? performance.now() : 0
     try {
       if (
         typeof message.hostEpoch !== 'string' ||
@@ -314,10 +324,16 @@ export class Mirror {
       this.#streamId = message.streamId
       this.#revision = nextRevision
       this.#data = nextState
+      diagnostics?.({
+        type: 'snapshot:applied',
+        revision: nextRevision,
+        recovery: this.#phase === 'resyncing',
+        durationMs: performance.now() - started,
+      })
       this.#publish('ready')
     } catch (error) {
       if (this.#phase === 'resyncing') {
-        this.fail(toMirelError(error, 'SYNC_FAILED'))
+        this.fail(toMirelError(error, 'SYNC_FAILED'), 'invalid-stream')
       } else {
         this.resync(error)
       }
@@ -337,7 +353,10 @@ export class Mirror {
       if (this.#phase === 'syncing' || this.#phase === 'subscribing' || this.#phase === 'resyncing') {
         if (this.#pendingCommitMessages.length < 1_000) this.#pendingCommitMessages.push(message)
         else if (this.#phase === 'resyncing') {
-          this.fail(new MirelError('SYNC_FAILED', 'Initialization commit buffer overflowed.'))
+          this.fail(
+            new MirelError('SYNC_FAILED', 'Initialization commit buffer overflowed.'),
+            'invalid-stream',
+          )
         } else {
           this.resync(new MirelError('SYNC_FAILED', 'Initialization commit buffer overflowed.'))
         }
@@ -349,9 +368,17 @@ export class Mirror {
   }
 
   #applyCommits(message: CommitsMessage): void {
+    const diagnostics = getRendererDiagnostics()
+    const started = diagnostics ? performance.now() : 0
     try {
       const applied = this.#applyCommitBatch(this.#data!, this.#revision, message)
       if (!applied.changed) return
+      diagnostics?.({
+        type: 'commit:applied',
+        revision: applied.revision,
+        commits: applied.revision - this.#revision,
+        durationMs: performance.now() - started,
+      })
       this.#data = applied.state
       this.#revision = applied.revision
       if (this.#timer !== undefined && this.#revision >= this.#knownRevision) this.#stopTimer()
@@ -379,6 +406,11 @@ export class Mirror {
       }
       if (commit.revision <= nextRevision) continue
       if (commit.baseRevision !== nextRevision) {
+        getRendererDiagnostics()?.({
+          type: 'sync:gap',
+          expectedRevision: nextRevision,
+          baseRevision: commit.baseRevision,
+        })
         throw new MirelError(
           'SYNC_FAILED',
           `Revision gap: expected ${nextRevision}, received ${commit.baseRevision}.`,

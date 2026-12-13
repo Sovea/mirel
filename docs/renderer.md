@@ -66,3 +66,38 @@ A window observing someone else's write receives no action result. If it
 misses the last update, it may still report `ready` until a later commit
 reveals the gap. If freshness matters when returning to a window, refresh
 the relevant subscribed store on resume. Each refresh downloads a snapshot.
+
+## Refresh when a window becomes visible
+
+Attach this helper while your view holds a subscription. Pass a minimum
+interval in milliseconds if the view can tolerate skipping a refresh on
+quick switches. Pass zero to refresh on every return. A stale connection
+can always try again.
+
+```ts
+// renderer/refresh-on-return.ts
+import type { RendererStore } from '@sovea/mirel/renderer'
+
+export function refreshOnReturn(
+  client: Pick<RendererStore, 'getStatus' | 'resync'>,
+  minIntervalMs: number,
+) {
+  let lastRefresh = -Infinity
+  function refresh() {
+    if (document.visibilityState !== 'visible') return
+    const { phase } = client.getStatus()
+    if (phase !== 'ready' && phase !== 'stale') return
+    const now = performance.now()
+    if (phase === 'ready' && now - lastRefresh < minIntervalMs) return
+    lastRefresh = now
+    client.resync()
+  }
+  document.addEventListener('visibilitychange', refresh)
+  return () => document.removeEventListener('visibilitychange', refresh)
+}
+```
+
+Use the store's status subscription to handle recovery failures. Remove
+the listener when the view unmounts. This policy depends on visibility
+changes, so it cannot detect a lost final update in a continuously visible
+window.

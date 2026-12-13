@@ -56,8 +56,15 @@ declare global {
   }
 }
 
+let reportedRecoveries = 0
 configureRenderer({
   bridge: () => window.api.mirel,
+  diagnostics:
+    location.hash === '#diagnostics'
+      ? (event) => {
+          if (event.type === 'sync:recovery' && event.reason === 'revision-timeout') reportedRecoveries++
+        }
+      : undefined,
 })
 
 const useE2E = createStore<E2EStore>('e2e-store', {
@@ -156,7 +163,12 @@ window.mirelE2E = {
     try {
       await client.ready()
       const count = await client.invoke('increment', [1], { timeoutMs: 8000 })
-      if (recoveries !== 1 || client.getState()?.count !== count || client.getStatus().phase !== 'ready') {
+      if (
+        recoveries !== 1 ||
+        reportedRecoveries !== recoveries ||
+        client.getState()?.count !== count ||
+        client.getStatus().phase !== 'ready'
+      ) {
         throw new Error('The action did not recover its missing commit with a single snapshot.')
       }
       return count

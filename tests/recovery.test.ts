@@ -1,10 +1,18 @@
 import { expect, onTestFinished, test, vi } from 'vitest'
+import type { RendererDiagnosticEvent } from '../src'
 import type { MainMessage, RendererRequest } from '../src/internal/protocol'
 import { createStore as createMainStore } from '../src/main'
-import { type Transport, createStore } from '../src/renderer'
+import { type Transport, configureRenderer, createStore, resetRendererConfig } from '../src/renderer'
 import { type CreateTestRuntimeOptions, createTestRuntime } from '../src/testing'
 
 const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms)
+
+function observeRenderer() {
+  const events: RendererDiagnosticEvent[] = []
+  configureRenderer({ diagnostics: (event) => events.push(event) })
+  onTestFinished(resetRendererConfig)
+  return events
+}
 
 // Drop selected pushes after Main sends them. Requests, replies and authorization run normally.
 function connect(options: CreateTestRuntimeOptions = {}) {
@@ -217,6 +225,7 @@ test('losing both snapshots rejects queued work without dispatch and permits exp
 
 test('losing the recovery snapshot after a write fails closed without replay', async () => {
   const { a, requests, drop, host } = connect()
+  const events = observeRenderer()
   a.subscribe(() => {})
   await a.ready()
   drop.add('COMMITS')
@@ -231,10 +240,16 @@ test('losing the recovery snapshot after a write fails closed without replay', a
   expect(host.revision).toBe(1)
   expect(requests).toEqual(['SUBSCRIBE', 'ACTION', 'RESYNC', 'UNSUBSCRIBE'])
   expect(vi.getTimerCount()).toBe(0)
+  expect(events.slice(-3)).toEqual([
+    { type: 'sync:recovery', revision: 0, reason: 'revision-timeout' },
+    { type: 'sync:stale', revision: 0, reason: 'snapshot-timeout' },
+    { type: 'action:barrier', outcome: 'interrupted', targetRevision: 1, durationMs: 5250 },
+  ])
 })
 
 test('a detected gap supersedes the delayed recovery immediately', async () => {
   const { a, drop, requests, host } = connect()
+  const events = observeRenderer()
   a.subscribe(() => {})
   await a.ready()
   drop.add('COMMITS')
@@ -247,10 +262,17 @@ test('a detected gap supersedes the delayed recovery immediately', async () => {
   expect(a.getState()?.count).toBe(2)
   await advance(1000)
   expect(requests).toEqual(['SUBSCRIBE', 'ACTION', 'RESYNC'])
+  expect(events.slice(-4)).toEqual([
+    { type: 'sync:gap', expectedRevision: 0, baseRevision: 1 },
+    { type: 'sync:recovery', revision: 0, reason: 'invalid-stream' },
+    { type: 'snapshot:applied', revision: 2, recovery: true, durationMs: 0 },
+    { type: 'action:barrier', outcome: 'reached', targetRevision: 1, durationMs: 10 },
+  ])
 })
 
 test('a caller timeout leaves a known missing revision recoverable by a sibling', async () => {
   const { a, b, drop, requests } = connect()
+  const events = observeRenderer()
   const stop = a.subscribe(() => {})
   b.subscribe(() => {})
   await a.ready()
@@ -264,6 +286,32 @@ test('a caller timeout leaves a known missing revision recoverable by a sibling'
   await advance(200)
   expect(b.getState()?.count).toBe(1)
   expect(requests).toEqual(['SUBSCRIBE', 'ACTION', 'RESYNC'])
+  expect(events.filter((event) => event.type === 'action:barrier')).toEqual([
+    { type: 'action:barrier', outcome: 'timeout', targetRevision: 1, durationMs: 50 },
+  ])
+})
+
+test('a caller abort before the result ends only the result wait', async () => {
+  const main = vi.fn()
+  const { a } = connect({ diagnostics: main })
+  const events = observeRenderer()
+  const controller = new AbortController()
+  a.subscribe(() => {})
+  await a.ready()
+  const result = expect(a.invoke('slow', [], { signal: controller.signal })).rejects.toMatchObject({
+    code: 'ABORTED',
+  })
+  await advance(100)
+  controller.abort()
+  await result
+  await advance(0)
+  expect(events.slice(1)).toEqual([{ type: 'action:result', outcome: 'aborted', durationMs: 100 }])
+  expect(main).toHaveBeenCalledWith({
+    type: 'action:completed',
+    outcome: 'aborted',
+    revision: 0,
+    durationMs: 100,
+  })
 })
 
 test('disposing the last handle cancels recovery and its timer', async () => {
