@@ -15,7 +15,8 @@
     "url": "https://github.com/Sovea/mirel/issues"
   },
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   },
   "sideEffects": false,
   "engines": {

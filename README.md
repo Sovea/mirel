@@ -7,11 +7,11 @@
 
 Mirel keeps state synchronized across Electron windows without hand-rolled IPC channels or duplicate schemas. Define a store once in Main, expose a single fixed Preload bridge, and read a typed local mirror from every window.
 
-![Adjusting lighting, exposure, and grid in the floating Inspector window updates the Canvas window live while local drafts stay isolated until applied.](examples/multi-window-react/sync.gif)
+![Adjusting lighting, exposure, and grid in the floating Inspector window updates the Canvas window live while local drafts stay isolated until applied.](https://raw.githubusercontent.com/Sovea/mirel/main/examples/multi-window-react/sync.gif)
 
-*In the [two-window studio example](examples/multi-window-react/README.md), Inspector changes sync to Canvas through Main in ~0.3–0.5 ms with ~300-byte deltas, local title drafts stay in Canvas until applied, and long exports cancel cleanly without blocking sibling windows.*
+*In the [two-window studio example](https://github.com/Sovea/mirel/tree/main/examples/multi-window-react#readme), Inspector changes sync to Canvas through Main in ~0.3–0.5 ms with ~300-byte deltas, local title drafts stay in Canvas until applied, and long exports cancel cleanly without blocking sibling windows.*
 
-[Run the studio example](examples/multi-window-react/README.md) · [Quick start](#quick-start) · [API reference](docs/api-reference.md)
+[Run the studio example](https://github.com/Sovea/mirel/tree/main/examples/multi-window-react#readme) · [Quick start](#quick-start) · [API reference](docs/api-reference.md)
 
 ## Why Mirel
 
@@ -137,4 +137,4 @@ pnpm test:e2e
 pnpm bench
 ```
 
-[Contributing](CONTRIBUTING.md) · [Report a vulnerability](SECURITY.md) · [MIT license](LICENSE)
+[Contributing](https://github.com/Sovea/mirel/blob/main/CONTRIBUTING.md) · [Report a vulnerability](https://github.com/Sovea/mirel/blob/main/SECURITY.md) · [MIT license](LICENSE)
