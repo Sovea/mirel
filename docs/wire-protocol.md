@@ -19,13 +19,21 @@ before authorization or scope creation. Actions and cancellations use `commandId
 
 ## Main pushes and responses
 
-- `SNAPSHOT`: `{ subscriptionId, hostEpoch, streamId, requestId, revision, state }` establishes a new baseline. Echoing `requestId` ensures an earlier in-flight Snapshot cannot hijack a newer `SUBSCRIBE` or `RESYNC`.
+- `SNAPSHOT`: `{ subscriptionId, hostEpoch, streamId, requestId, revision, state, batchIntervalMs? }` establishes a new baseline. Echoing `requestId` ensures an earlier in-flight Snapshot cannot hijack a newer `SUBSCRIBE` or `RESYNC`. Main includes the batch interval for timed flushes. An absent hint gives the renderer the default microtask timing.
 - `COMMITS`: carries ordered commits (or squashed Range Commits) for one `{ hostEpoch, streamId }`.
 - `STREAM_CLOSED`: `{ subscriptionId, hostEpoch?, streamId?, error }` notifies an active client that Main closed its stream (store unregistered, `disconnect()`, or runtime disposed).
 - `ACTION_RESULT`: returns `{ ok, result | error, visibleThroughRevision, hostEpoch, commandId }`.
 
 A Mirror ignores snapshots and stream closures with a missing or mismatched
 `subscriptionId`. Each new snapshot establishes a new `streamId` for commit delivery.
+The request acknowledgment and the snapshot can arrive in either order.
+The first matching snapshot completes the handshake, even if the reply is
+still in flight. A reply alone cannot make a Mirror ready.
+
+For a recovery within the same host epoch, the snapshot and its buffered
+commits must reach at least the revision known when the request started.
+A new epoch establishes its own revision baseline and invalidates pending
+results from the previous epoch.
 
 ## Commit & semantic WireChange format
 

@@ -188,6 +188,10 @@ async function run() {
     return b.phase === 'ready' && b.count === 5
   })
 
+  const recoveredCount = await execute(first, 'verifyRecovery()')
+  assert(recoveredCount === 6 && host.getState().count === 6, 'recovery changed the write count')
+  await waitUntil(async () => (await execute(second, 'getSnapshot()')).count === recoveredCount)
+
   // Window destruction aborts in-flight action.
   const startedBeforeDestroy = waitStartedCount
   const abortedBeforeDestroy = waitAbortedCount

@@ -45,7 +45,24 @@ implement `request(request)` and `listen(listener)` with opaque messages.
 Reuse the same transport object to share a subscription. See the
 [in-memory test example](testing.md).
 
-A gap in the revision stream triggers a fresh snapshot. If recovery fails,
-the phase becomes `stale`. With an active subscription, call `resync()`
-and wait for `ready()` to recover. A new subscription can also restart
-synchronization. A disposed handle is final. Create another handle to resume.
+A gap between revisions triggers a fresh snapshot immediately. A subscribed
+window can also detect a missing final update from an action result. If the
+local revision still lags after the normal batch interval plus 250 ms, the
+shared Mirror requests a snapshot. All handles on that Mirror share one
+recovery. Mirel never repeats the write.
+
+Each subscription or recovery request allows 30 seconds for a reply or
+snapshot, including time spent in Main's access policy. A successful reply
+starts a separate 5-second wait if the snapshot is still missing. Losing
+an acknowledged initial snapshot triggers one recovery request. Losing the
+recovery snapshot or getting no response at all leaves the Mirror `stale`
+and rejects pending work. Background windows may run timers late.
+
+With an active subscription, call `resync()` and await `ready()` to recover
+from `stale`. A new subscription can also restart synchronization. A disposed
+handle is final. Create another handle to resume.
+
+A window observing someone else's write receives no action result. If it
+misses the last update, it may still report `ready` until a later commit
+reveals the gap. If freshness matters when returning to a window, refresh
+the relevant subscribed store on resume. Each refresh downloads a snapshot.

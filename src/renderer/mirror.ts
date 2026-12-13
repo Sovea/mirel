@@ -1,6 +1,7 @@
 import { type WireChange, applyWireChangeGroups } from '../internal/changes'
 import { MirelError, deserializeError, isSerializedMirelError } from '../internal/errors'
 import {
+  COMMIT_GRACE_MS,
   type CommitsMessage,
   PROTOCOL_VERSION,
   type ResyncRequest,
@@ -9,11 +10,16 @@ import {
   type SubscribeRequest,
   type UnsubscribeRequest,
   envelope,
+  isBatchInterval,
 } from '../internal/protocol'
 import { cloneSyncTree, isPlainObject } from '../internal/sync-value'
 import { Listeners } from './listeners'
 import type { MirelStatus, MirrorPhase } from './store'
 import { type Transport, listenTransportForStore } from './transport'
+
+// Authorization may still be running until Main acknowledges the request.
+const REQUEST_TIMEOUT_MS = 30_000
+const SNAPSHOT_TIMEOUT_MS = 5_000
 
 type Observer = (mirror: Mirror) => void
 const registry = new WeakMap<Transport, Map<string, Mirror>>()
@@ -40,9 +46,11 @@ export class Mirror {
   #listenDispose?: () => void
   #closed = false
   #streamId?: string
-  #expectedRequestId?: string
+  #pendingSnapshot?: { requestId: string; hostEpoch?: string; minRevision: number }
   #pendingCommitMessages: CommitsMessage[] = []
-  #resyncInFlight = false
+  #timer?: ReturnType<typeof setTimeout>
+  #batchIntervalMs = 0
+  #knownRevision = 0
   #revision = 0
   #phase: MirrorPhase = 'idle'
   #hostEpoch?: string
@@ -88,18 +96,73 @@ export class Mirror {
     }
   }
 
+  #stopTimer() {
+    if (this.#timer !== undefined) clearTimeout(this.#timer)
+    this.#timer = undefined
+  }
+
+  // Keep the first deadline even if newer results arrive. A caller may leave
+  // while other subscribers still need the highest known revision.
+  expectRevision(target: number) {
+    if (this.#closed || this.#phase !== 'ready' || target <= this.#revision) return
+    this.#knownRevision = Math.max(target, this.#knownRevision)
+    if (this.#timer !== undefined) return
+    const stream = this.#streamId
+    this.#timer = setTimeout(() => {
+      if (this.#closed || this.#phase !== 'ready' || this.#streamId !== stream) return
+      this.#timer = undefined
+      if (this.#revision < target) {
+        this.resync(
+          new MirelError('SYNC_FAILED', 'Timed out waiting for a known revision.', {
+            reason: 'revision-timeout',
+            revision: this.#revision,
+            target,
+          }),
+        )
+      } else if (this.#revision < this.#knownRevision) {
+        this.expectRevision(this.#knownRevision)
+      }
+    }, this.#batchIntervalMs + COMMIT_GRACE_MS)
+  }
+
+  #waitForSnapshot(requestId: string, acknowledged: boolean) {
+    this.#stopTimer()
+    this.#timer = setTimeout(
+      () => {
+        if (this.#pendingSnapshot?.requestId !== requestId) return
+        if (!acknowledged) {
+          this.fail(
+            new MirelError('SYNC_FAILED', 'No response to the snapshot request.', {
+              reason: 'request-timeout',
+            }),
+          )
+          return
+        }
+        const error = new MirelError('SYNC_FAILED', 'The acknowledged snapshot did not arrive.', {
+          reason: 'snapshot-timeout',
+        })
+        if (this.#phase === 'resyncing') this.fail(error)
+        else this.resync(error)
+      },
+      acknowledged ? SNAPSHOT_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
+    )
+  }
+
   #open(error?: MirelError) {
-    if (this.#closed || this.#resyncInFlight) return
+    if (this.#closed || this.#phase === 'resyncing') return
     const requestId = createId()
     const hostEpoch = this.#hostEpoch
     const streamId = this.#streamId
-    this.#expectedRequestId = requestId
-    this.#resyncInFlight = !!error
+    this.#stopTimer()
+    // Only results known before this request constrain its snapshot.
+    const pending = { requestId, hostEpoch, minRevision: Math.max(this.#revision, this.#knownRevision) }
+    this.#pendingSnapshot = pending
+    this.#knownRevision = 0
     this.#hostEpoch = undefined
     this.#streamId = undefined
     this.#pendingCommitMessages.length = 0
     this.#publish(error ? 'resyncing' : 'subscribing', error)
-    if (this.#closed || this.#expectedRequestId !== requestId) return
+    if (this.#pendingSnapshot !== pending) return
     try {
       if (!this.#listenDispose) {
         const off = listenTransportForStore(this.transport, this.name, (message) =>
@@ -112,17 +175,21 @@ export class Mirror {
         this.#listenDispose = off
       }
       if (!error) this.#publish('syncing')
-      if (this.#closed || this.#expectedRequestId !== requestId) return
+      if (this.#pendingSnapshot !== pending) return
       const request: SubscribeRequest | ResyncRequest = {
         ...envelope(this.name, this.version),
         subscriptionId: this.#subscriptionId,
         requestId,
         ...(error ? { type: 'RESYNC', hostEpoch, streamId } : { type: 'SUBSCRIBE' }),
       }
+      this.#waitForSnapshot(requestId, false)
       void this.transport.request(request).then(
         (result) => {
-          if (this.#closed || this.#expectedRequestId !== requestId) return
-          if (isRecord(result) && result.ok === true) return
+          if (this.#pendingSnapshot !== pending) return
+          if (isRecord(result) && result.ok === true) {
+            this.#waitForSnapshot(requestId, true)
+            return
+          }
           const failure =
             isRecord(result) && result.ok === false && isSerializedMirelError(result.error)
               ? deserializeError(result.error)
@@ -130,11 +197,11 @@ export class Mirror {
           this.fail(failure)
         },
         (reason) => {
-          if (this.#expectedRequestId === requestId) this.fail(toMirelError(reason, 'TRANSPORT_DISCONNECTED'))
+          if (this.#pendingSnapshot === pending) this.fail(toMirelError(reason, 'TRANSPORT_DISCONNECTED'))
         },
       )
     } catch (reason) {
-      if (this.#expectedRequestId === requestId) this.fail(toMirelError(reason, 'TRANSPORT_DISCONNECTED'))
+      if (this.#pendingSnapshot === pending) this.fail(toMirelError(reason, 'TRANSPORT_DISCONNECTED'))
     }
   }
 
@@ -152,9 +219,10 @@ export class Mirror {
   #close(notifyMain = true) {
     if (this.#closed) return
     this.#closed = true
+    this.#stopTimer()
     this.forget()
     this.#pendingCommitMessages.length = 0
-    this.#expectedRequestId = undefined
+    this.#pendingSnapshot = undefined
     try {
       this.#listenDispose?.()
     } catch {
@@ -205,12 +273,13 @@ export class Mirror {
   }
 
   #handleSnapshot(message: SnapshotMessage): void {
-    if (this.#phase !== 'syncing' && this.#phase !== 'subscribing' && this.#phase !== 'resyncing') return
-    if (message.requestId !== this.#expectedRequestId) return
+    const pending = this.#pendingSnapshot
+    if (!pending || message.requestId !== pending.requestId) return
     try {
       if (
         typeof message.hostEpoch !== 'string' ||
         typeof message.streamId !== 'string' ||
+        (message.batchIntervalMs !== undefined && !isBatchInterval(message.batchIntervalMs)) ||
         !isRevision(message.revision)
       ) {
         throw new MirelError('INVALID_MESSAGE', 'Snapshot metadata is invalid.')
@@ -231,15 +300,23 @@ export class Mirror {
         nextRevision = applied.revision
       }
 
+      if (pending.hostEpoch === message.hostEpoch && nextRevision < pending.minRevision) {
+        throw new MirelError('SYNC_FAILED', 'Snapshot did not reach the known revision.', {
+          reason: 'revision-regression',
+          revision: nextRevision,
+          target: pending.minRevision,
+        })
+      }
+      this.#batchIntervalMs = message.batchIntervalMs ?? 0
+      this.#stopTimer()
+      this.#pendingSnapshot = undefined
       this.#hostEpoch = message.hostEpoch
       this.#streamId = message.streamId
-      this.#expectedRequestId = undefined
       this.#revision = nextRevision
       this.#data = nextState
-      this.#resyncInFlight = false
       this.#publish('ready')
     } catch (error) {
-      if (this.#resyncInFlight) {
+      if (this.#phase === 'resyncing') {
         this.fail(toMirelError(error, 'SYNC_FAILED'))
       } else {
         this.resync(error)
@@ -259,7 +336,7 @@ export class Mirror {
     if (!this.#hostEpoch || !this.#streamId) {
       if (this.#phase === 'syncing' || this.#phase === 'subscribing' || this.#phase === 'resyncing') {
         if (this.#pendingCommitMessages.length < 1_000) this.#pendingCommitMessages.push(message)
-        else if (this.#resyncInFlight) {
+        else if (this.#phase === 'resyncing') {
           this.fail(new MirelError('SYNC_FAILED', 'Initialization commit buffer overflowed.'))
         } else {
           this.resync(new MirelError('SYNC_FAILED', 'Initialization commit buffer overflowed.'))
@@ -277,6 +354,7 @@ export class Mirror {
       if (!applied.changed) return
       this.#data = applied.state
       this.#revision = applied.revision
+      if (this.#timer !== undefined && this.#revision >= this.#knownRevision) this.#stopTimer()
       this.#publish('ready')
     } catch (error) {
       this.resync(error)

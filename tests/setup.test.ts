@@ -510,6 +510,7 @@ describe('createRuntime, configureMain & MirelRuntime', () => {
     const store = createStore('main-store', { autoRegister: false, state: {} })
     expect(() => setupTestRuntime({ stores: [store, store] })).toThrow(/more than once/)
     expect(() => setupTestRuntime({ batching: { intervalMs: -1 } })).toThrow(/intervalMs/)
+    expect(() => setupTestRuntime({ batching: { intervalMs: 2_147_483_647 } })).toThrow(/intervalMs/)
 
     const runtime = setupTestRuntime({ stores: [store] })
     expect(() => setupTestRuntime({ stores: [store] })).toThrow(/already active/)

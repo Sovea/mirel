@@ -5,6 +5,14 @@ import type { SyncRecord } from './sync-value'
 export const PROTOCOL_VERSION = 1 as const
 export const DEFAULT_NAMESPACE = 'mirel'
 
+// Leave room for the renderer's grace period in a signed 32-bit timer delay.
+export const COMMIT_GRACE_MS = 250
+export const MAX_BATCH_INTERVAL_MS = 2_147_483_647 - COMMIT_GRACE_MS
+
+export function isBatchInterval(value: unknown): value is number {
+  return typeof value === 'number' && value >= 0 && value <= MAX_BATCH_INTERVAL_MS
+}
+
 const NAMESPACE_RE = /^[a-zA-Z0-9._-]{1,64}$/
 
 export function assertNamespace(namespace: string): string {
@@ -84,6 +92,8 @@ export interface Commit {
 }
 
 export interface SnapshotMessage extends SubscriptionEnvelope {
+  /** Private scheduling hint. The default microtask policy omits it. */
+  readonly batchIntervalMs?: number
   readonly type: 'SNAPSHOT'
   readonly requestId: string
   readonly hostEpoch: string

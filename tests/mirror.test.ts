@@ -1,4 +1,4 @@
-import { describe, expect, test, vi } from 'vitest'
+import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { MirelError, type StoreLike } from '../src'
 import type { RendererRequest, RequestResult, SnapshotMessage } from '../src/internal/protocol'
 import {
@@ -560,6 +560,119 @@ describe('RendererStore (createStore)', () => {
     transport.emit(commits('stream-2', 7, 7, 'count', 8))
     expect(store.getStatus().phase).toBe('resyncing')
     unsubscribe()
+  })
+})
+
+describe('snapshot and revision deadlines', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    return () => vi.useRealTimers()
+  })
+
+  function start() {
+    const transport = new FakeTransport()
+    const store = createStore<MirrorStore>('mirror', { transport })
+    store.subscribe(() => {})
+    let target = 0
+    transport.actionResult = ({ commandId }) => ({
+      type: 'ACTION_RESULT',
+      protocolVersion: 1,
+      contractVersion: 1,
+      store: 'mirror',
+      commandId,
+      hostEpoch: 'epoch-1',
+      visibleThroughRevision: ++target,
+      ok: true,
+      result: target,
+    })
+    return { store, transport }
+  }
+
+  test('ignores the first snapshot after the replacement request and clears the timer on success', async () => {
+    const { store, transport } = start()
+    const initial = transport.lastSubscription
+    await vi.advanceTimersByTimeAsync(5_000)
+    const recovery = transport.lastSubscription
+    expect(recovery.type).toBe('RESYNC')
+    expect(recovery.subscriptionId).toBe(initial.subscriptionId)
+    expect(recovery.requestId).not.toBe(initial.requestId)
+    transport.emit(snapshot(initial))
+    expect(store.getStatus().phase).toBe('resyncing')
+    transport.emit(snapshot(recovery, 'fresh', 1))
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(store.getStatus()).toEqual({ phase: 'ready', revision: 1 })
+    expect(vi.getTimerCount()).toBe(0)
+    store.dispose()
+  })
+
+  test('checks recovery against the highest known revision after applying buffered commits', async () => {
+    const { store, transport } = start()
+    transport.emit(snapshot(transport.lastSubscription))
+    const pending = store.actions.increment(1)
+    await vi.advanceTimersByTimeAsync(250)
+    expect(transport.lastSubscription.type).toBe('RESYNC')
+    transport.emit(commits('fresh', 0, 1, 'count', 1))
+    transport.emit(snapshot(transport.lastSubscription, 'fresh', 0))
+    expect(await pending).toBe(1)
+    expect(store.getState()?.count).toBe(1)
+    expect(vi.getTimerCount()).toBe(0)
+    store.dispose()
+  })
+
+  test('rejects an insufficient recovery once without publishing an older revision', async () => {
+    const { store, transport } = start()
+    transport.emit(snapshot(transport.lastSubscription))
+    const results = [store.actions.increment(1), store.actions.increment(1)].map((action) =>
+      expect(action).rejects.toMatchObject({
+        code: 'SYNC_FAILED',
+        data: { reason: 'revision-regression', target: 2 },
+      }),
+    )
+    await vi.advanceTimersByTimeAsync(250)
+    transport.emit(snapshot(transport.lastSubscription, 'fresh', 1))
+    await Promise.all(results)
+    expect(store.getStatus().phase).toBe('stale')
+    expect(vi.getTimerCount()).toBe(0)
+    store.dispose()
+  })
+
+  test('rejects old actions but accepts the new host starting at revision zero', async () => {
+    const { store, transport } = start()
+    transport.emit(snapshot(transport.lastSubscription))
+    const result = expect(store.actions.increment(1)).rejects.toMatchObject({ code: 'SYNC_FAILED' })
+    await vi.advanceTimersByTimeAsync(250)
+    transport.emit({ ...snapshot(transport.lastSubscription, 'fresh', 0), hostEpoch: 'epoch-2' })
+    await result
+    expect(store.getStatus()).toEqual({ phase: 'ready', revision: 0 })
+    store.dispose()
+  })
+
+  test('gives a later outstanding target time to arrive after the first is reached', async () => {
+    const { store, transport } = start()
+    transport.emit(snapshot(transport.lastSubscription))
+    const first = store.actions.increment(1)
+    await vi.advanceTimersByTimeAsync(200)
+    const second = store.actions.increment(1)
+    await vi.advanceTimersByTimeAsync(1)
+    transport.emit(commits('stream-1', 0, 1, 'count', 1))
+    expect(await first).toBe(1)
+    await vi.advanceTimersByTimeAsync(49)
+    expect(transport.lastSubscription.type).toBe('SUBSCRIBE')
+    await vi.advanceTimersByTimeAsync(250)
+    expect(transport.lastSubscription.type).toBe('RESYNC')
+    transport.emit(snapshot(transport.lastSubscription, 'fresh', 2, { count: 2, unrelated: 0 }))
+    expect(await second).toBe(2)
+    store.dispose()
+  })
+
+  test('rejects invalid batch hints before scheduling a revision timer', () => {
+    const { store, transport } = start()
+    transport.emit({ ...snapshot(transport.lastSubscription), batchIntervalMs: -1 })
+    expect(transport.lastSubscription.type).toBe('RESYNC')
+    transport.emit({ ...snapshot(transport.lastSubscription), batchIntervalMs: 2 ** 31 })
+    expect(store.getStatus()).toMatchObject({ phase: 'stale', error: { code: 'INVALID_MESSAGE' } })
+    expect(vi.getTimerCount()).toBe(0)
+    store.dispose()
   })
 })
 

@@ -528,7 +528,10 @@ export class RendererStore<
         )
         return
       }
-      if (this.#status.revision < response.visibleThroughRevision) return
+      if (this.#status.revision < response.visibleThroughRevision) {
+        this.#mirror?.expectRevision(response.visibleThroughRevision)
+        return
+      }
     }
     this.#inFlightActions.delete(action)
     if (response.ok) {

@@ -6,6 +6,7 @@ import {
   useShallow,
 } from '@sovea/mirel/react'
 import {
+  createBridgeTransport,
   createScopedStore as createRendererScopes,
   createStore as createRendererStore,
 } from '@sovea/mirel/renderer'
@@ -21,6 +22,7 @@ declare global {
     mirelE2E: {
       ready(): Promise<void>
       verifySharing(): Promise<void>
+      verifyRecovery(): Promise<number>
       measureActions(iterations: number): Promise<number[]>
       increment(amount: number): Promise<number>
       setOther(value: number): Promise<void>
@@ -131,6 +133,35 @@ window.mirelE2E = {
       docs.dispose()
       stop()
       stopDoc()
+    }
+  },
+  async verifyRecovery() {
+    // Withhold commit pushes only from this connection. The other window still sees the write.
+    const bridge = createBridgeTransport({ bridge: window.api.mirel })
+    let recoveries = 0
+    const client = createRendererStore<E2EStore>('e2e-store', {
+      transport: {
+        request(request) {
+          if ((request as { type: string }).type === 'RESYNC') recoveries++
+          return bridge.request(request)
+        },
+        listen(listener) {
+          return bridge.listen((message) => {
+            if ((message as { type: string }).type !== 'COMMITS') listener(message)
+          })
+        },
+      },
+    })
+    client.subscribe(() => {})
+    try {
+      await client.ready()
+      const count = await client.invoke('increment', [1], { timeoutMs: 8000 })
+      if (recoveries !== 1 || client.getState()?.count !== count || client.getStatus().phase !== 'ready') {
+        throw new Error('The action did not recover its missing commit with a single snapshot.')
+      }
+      return count
+    } finally {
+      client.dispose()
     }
   },
   async measureActions(iterations) {

@@ -13,7 +13,7 @@ Each window reads a local copy and calls actions to change the shared state.
 [Run the two-window example](examples/multi-window-react/README.md) · [Quick start](#quick-start) · [API reference](docs/api-reference.md)
 
 - Infer action arguments, results and selectors from Main with `import type`.
-- Send changes after the initial snapshot. A missed update triggers a fresh snapshot.
+- Send changes after the initial snapshot. [Recover missing updates](docs/renderer.md#connections-and-recovery) when a revision gap or an action result reveals them.
 - Await an action in a subscribed window to read its committed changes locally.
 - Share a subscription when React and plain JavaScript use the same store and connection.
 - Give each document or workspace its own store with `createScopedStore`.

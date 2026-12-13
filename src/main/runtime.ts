@@ -7,10 +7,12 @@ import {
   type ActionResultMessage,
   type Commit,
   DEFAULT_NAMESPACE,
+  MAX_BATCH_INTERVAL_MS,
   type MainMessage,
   PROTOCOL_VERSION,
   type RendererRequest,
   type RequestResult,
+  isBatchInterval,
   messageChannel,
   requestChannel,
 } from '../internal/protocol'
@@ -262,9 +264,14 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
       'stores must be an array of MainStore or MainScopedStore instances.',
     )
   }
+  let batchIntervalMs: number | undefined
   if (options.batching !== undefined && options.batching !== 'microtask') {
-    if (!Number.isFinite(options.batching.intervalMs) || options.batching.intervalMs < 0) {
-      throw new MirelError('INVALID_CONTRACT', 'batching.intervalMs must be a non-negative finite number.')
+    batchIntervalMs = options.batching?.intervalMs
+    if (!isBatchInterval(batchIntervalMs)) {
+      throw new MirelError(
+        'INVALID_CONTRACT',
+        `batching.intervalMs must be between 0 and ${MAX_BATCH_INTERVAL_MS}.`,
+      )
     }
   }
 
@@ -662,6 +669,7 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
       const state = cloneSyncTree(store.getState(), `${store.name}.snapshot`) as SyncRecord
       const sent = send(subscriber, {
         type: 'SNAPSHOT',
+        ...(batchIntervalMs !== undefined ? { batchIntervalMs } : {}),
         protocolVersion: PROTOCOL_VERSION,
         contractVersion: store.version,
         store: store.name,
@@ -744,8 +752,8 @@ function createRuntimeInternal(options: CreateRuntimeOptions, onDisposed?: () =>
       }
     }
 
-    if (options.batching && options.batching !== 'microtask') {
-      entry.flushTimer = setTimeout(flush, options.batching.intervalMs)
+    if (batchIntervalMs !== undefined) {
+      entry.flushTimer = setTimeout(flush, batchIntervalMs)
     } else {
       queueMicrotask(flush)
     }

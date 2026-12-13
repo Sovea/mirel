@@ -34,6 +34,12 @@ without downloading a snapshot. In that case, rely on the return value.
 A failed transport can leave the outcome uncertain. Mirel never retries
 a write automatically.
 
+If Main replies before the local update arrives, the subscribed window can
+[recover a missing commit](renderer.md#connections-and-recovery) from a fresh
+snapshot. This also applies when a handler writes and then throws. The
+recovery timer starts only after a result arrives. Use `invoke` with
+`timeoutMs` to limit the entire call, including the wait for Main to reply.
+
 ## Cancel work in Main
 
 Pass an `AbortSignal` or a positive `timeoutMs` to `invoke`. Main creates its
@@ -71,8 +77,9 @@ export function loadSample(signal: AbortSignal) {
 }
 ```
 
-The caller rejects immediately with `ABORTED` or `TIMEOUT` and requests
-cancellation in Main. Delivery is best effort. Once Main accepts cancellation,
+The caller rejects immediately with `ABORTED` or `TIMEOUT`. For a dispatched
+action still awaiting a reply, Mirel also requests cancellation in Main.
+Delivery is best effort. Once Main accepts cancellation,
 later writes from that action fail, including writes inside `finally`.
 Keep the pending indicator in the calling window and clear it there. See the
 [two-window example](../examples/multi-window-react/README.md).

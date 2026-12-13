@@ -57,7 +57,7 @@ endpoint can have only one active runtime per namespace.
 | `stores` | Initial singleton stores and scoped managers |
 | `namespace` | Channel namespace, default `mirel`. Match it in Preload. |
 | `authorize` | Synchronous or async [access policy](security.md) |
-| `batching` | `'microtask'` by default, or `{ intervalMs }` |
+| `batching` | `'microtask'` by default, or `{ intervalMs }` from 0 to 2,147,483,397 ms, leaving room for the recovery timer |
 | `onError` | Receives a `MirelRuntimeErrorEvent` for request, send or action errors |
 | `ipcMain` | Injected IPC implementation, usually supplied by Electron |
 
@@ -92,6 +92,15 @@ transport takes precedence over bridge lookup.
 
 `MirelStatus` contains `phase`, `revision` and an optional `error`. Phases are
 `idle`, `subscribing`, `syncing`, `ready`, `resyncing`, `stale` and `disposed`.
+During [recovery](renderer.md#connections-and-recovery), a `SYNC_FAILED`
+error can include a reason in `error.data`.
+
+| Reason | Meaning |
+| --- | --- |
+| `revision-timeout` | A known action revision has yet to arrive. The Mirror requests a fresh snapshot. |
+| `request-timeout` | Neither the subscription reply nor its matching snapshot arrived in time. |
+| `snapshot-timeout` | Main acknowledged the request but the matching snapshot did not arrive in time. |
+| `revision-regression` | The recovered state falls behind a known revision of the same host. |
 
 `createScopedStore<typeof mainManager>(name, options?)` accepts a per-ID
 fallback factory or object and optional `idleReleaseMs`. The pool provides
